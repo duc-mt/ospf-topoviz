@@ -86,9 +86,18 @@ jobs:
           pyinstaller --onefile \
             --name ospf-topoviz-linux-amd64 \
             --add-data "config:config" \
+            --add-data "src/web:src/web" \
             --hidden-import "genie" \
             --hidden-import "pyats" \
             main.py
+
+      - name: Smoke test Linux binary
+        run: |
+          TMPDIR="$(mktemp -d)"
+          trap 'rm -rf "$TMPDIR"' EXIT
+          (cd "$TMPDIR" && "$OLDPWD/dist/ospf-topoviz-linux-amd64" --init && test -s settings.yaml)
+          ./dist/ospf-topoviz-linux-amd64 --config config/settings.yaml.example --replay samples/vyos --dry-run --output "$TMPDIR/topology.html"
+          test -s "$TMPDIR/topology.html"
 
       - name: Upload Linux Binary
         uses: actions/upload-artifact@v4

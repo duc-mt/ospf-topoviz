@@ -588,11 +588,14 @@ def run(args: argparse.Namespace, notifier: TelegramNotifier | None = None) -> i
         if target.exists():
             print("[.] settings.yaml already exists, skipping")
             return EXIT_OK
-        sample_path = (
-            (Path(sys._MEIPASS) / "config" / "settings.yaml")
+        config_root = (
+            Path(sys._MEIPASS) / "config"
             if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS")
-            else BASE_DIR / "config" / "settings.yaml"
+            else BASE_DIR / "config"
         )
+        sample_path = config_root / "settings.yaml.example"
+        if not sample_path.exists():
+            sample_path = config_root / "settings.yaml"
         if sample_path.exists():
             target.write_text(sample_path.read_text(encoding="utf-8"), encoding="utf-8")
             print("[+] Created sample settings.yaml")

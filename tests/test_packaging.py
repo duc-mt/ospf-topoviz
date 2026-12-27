@@ -49,3 +49,103 @@ def test_env_example_ssh_credentials_override_device_entries(monkeypatch) -> Non
     assert entries[0]["username"] == "noc_operator"
     assert entries[0]["password"] == "CHANGE_ME_PASSWORD"
     assert entries[0]["secret"] == "enable-sec"
+
+
+def test_init_works_from_clean_checkout_without_settings_yaml(
+    tmp_path, monkeypatch
+) -> None:
+    import shutil
+
+    import yaml
+
+    import main
+
+    tmp_base = tmp_path / "repo"
+    (tmp_base / "config").mkdir(parents=True)
+    shutil.copy2(
+        ROOT / "config" / "settings.yaml.example",
+        tmp_base / "config" / "settings.yaml.example",
+    )
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    monkeypatch.setattr(main, "BASE_DIR", tmp_base)
+    monkeypatch.chdir(workdir)
+
+    rc = main.run(main.parse_args(["--init"]))
+    assert rc == main.EXIT_OK
+    created = workdir / "settings.yaml"
+    assert created.is_file()
+    assert yaml.safe_load(created.read_text(encoding="utf-8")) == yaml.safe_load(
+        (ROOT / "config" / "settings.yaml.example").read_text(encoding="utf-8")
+    )
+
+
+def test_pyinstaller_ci_bundle_supports_init_and_explorer_html(
+    tmp_path, monkeypatch
+) -> None:
+    import re
+    import shutil
+    import sys
+
+    import yaml
+
+    import main
+    from src.explorer import render_html
+
+    ci_data = yaml.safe_load(
+        (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    )
+    steps = ci_data["jobs"]["build-linux"]["steps"]
+    pkg_step = next(s for s in steps if s.get("name") == "Package with PyInstaller")
+    pairs = re.findall(r'--add-data\s+"([^":]+):([^"]+)"', pkg_step["run"])
+    assert pairs, "expected --add-data flags in Package with PyInstaller step"
+
+    fake_meipass = tmp_path / "meipass"
+    fake_meipass.mkdir()
+    for src_rel, dst_rel in pairs:
+        src = ROOT / src_rel
+        dst = fake_meipass / dst_rel
+        if src.is_dir():
+            shutil.copytree(
+                src,
+                dst,
+                ignore=shutil.ignore_patterns("settings.yaml")
+                if src_rel == "config"
+                else None,
+            )
+        else:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+
+    workdir = tmp_path / "run_dir"
+    workdir.mkdir()
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(fake_meipass), raising=False)
+    monkeypatch.chdir(workdir)
+
+    rc = main.run(main.parse_args(["--init"]))
+    assert rc == main.EXIT_OK
+    assert (workdir / "settings.yaml").is_file()
+
+    scene = {"meta": {"routers": 1, "theme": "auto"}, "nodes": [], "links": []}
+    html_out = render_html(scene)
+    assert "<!DOCTYPE html>" in html_out
+
+
+def test_frozen_render_html_fails_when_meipass_missing_explorer_html(
+    tmp_path, monkeypatch
+) -> None:
+    import sys
+
+    import pytest
+
+    from src.explorer import render_html
+
+    empty_meipass = tmp_path / "empty_meipass"
+    empty_meipass.mkdir()
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(empty_meipass), raising=False)
+
+    scene = {"meta": {"routers": 1, "theme": "auto"}, "nodes": [], "links": []}
+    with pytest.raises(FileNotFoundError):
+        render_html(scene)
