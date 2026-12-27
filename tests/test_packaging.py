@@ -149,3 +149,54 @@ def test_frozen_render_html_fails_when_meipass_missing_explorer_html(
     scene = {"meta": {"routers": 1, "theme": "auto"}, "nodes": [], "links": []}
     with pytest.raises(FileNotFoundError):
         render_html(scene)
+
+
+def test_requires_python_matches_stdlib_features_used() -> None:
+    import ast
+    import re
+    import tomllib
+
+    uses_datetime_utc = False
+    py_files = [ROOT / "main.py", *(ROOT / "src").rglob("*.py")]
+    for py_file in py_files:
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.ImportFrom)
+                and node.module == "datetime"
+                and any(alias.name == "UTC" for alias in node.names)
+            ):
+                uses_datetime_utc = True
+                break
+        if uses_datetime_utc:
+            break
+
+    assert uses_datetime_utc, "expected repo to use datetime.UTC"
+
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    req_py = pyproject["project"]["requires-python"]
+    m = re.fullmatch(r">=(\d+)\.(\d+)", req_py)
+    assert m is not None, f"unexpected requires-python format: {req_py!r}"
+    assert (int(m.group(1)), int(m.group(2))) >= (3, 11)
+
+    target_ver = pyproject["tool"]["ruff"]["target-version"]
+    tm = re.fullmatch(r"py(\d)(\d+)", target_ver)
+    assert tm is not None, f"unexpected ruff target-version: {target_ver!r}"
+    assert (int(tm.group(1)), int(tm.group(2))) >= (3, 11)
+
+    first_req_line = (
+        (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()[0]
+    )
+    assert "3.10" not in first_req_line
+
+
+def test_ci_tests_python_311_and_312() -> None:
+    import yaml
+
+    ci_data = yaml.safe_load(
+        (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    )
+    test_job = ci_data["jobs"]["test"]
+    versions = test_job["strategy"]["matrix"]["python-version"]
+    assert "3.11" in versions
+    assert "3.12" in versions

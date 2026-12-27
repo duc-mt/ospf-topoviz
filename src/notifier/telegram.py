@@ -14,7 +14,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -164,7 +164,7 @@ class TelegramNotifier(BaseNotifier):
         metadata: dict[str, Any] | None = None,
     ) -> str:
         icon = SEVERITY_ICONS.get(level.lower(), "ℹ️ [EVENT]")
-        now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        now_str = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
 
         target = "N/A"
         footer = None

@@ -54,7 +54,7 @@ For offline environments on Linux (or Windows WSL2) without needing Python or pi
 
 | Dependency | Version |
 |---|---|
-| Python | ≥ 3.10 |
+| Python | ≥ 3.11 |
 | Graphviz (`dot`) | system package — see below |
 | netmiko | ≥ 4.3, < 5 |
 | pyATS / Genie | ≥ 24.1 |
