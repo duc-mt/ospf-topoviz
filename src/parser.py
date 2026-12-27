@@ -447,6 +447,12 @@ class OSPFParser(BaseParser):
         snapshot = cls._neighbor_snapshot(details)
         if snapshot:
             meta["neighbors"] = snapshot
+        polled_neighbors = sorted(
+            {d.router_id for d in (details or ()) if d.router_id and d.neighbors_known},
+            key=node_sort_key,
+        )
+        if polled_neighbors:
+            meta["neighbors_polled"] = polled_neighbors
         meta.update(metadata or {})
         return {
             "metadata": meta,

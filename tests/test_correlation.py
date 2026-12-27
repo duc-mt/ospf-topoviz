@@ -945,3 +945,52 @@ def test_trace_prefix_and_asbr_findings_scope_type7_nssa_to_its_area():
         for f in asbr_findings(g_split, SourceDetail("s", router_id=A))
         if f.kind == ASBR_UNREACHABLE
     ] == []
+
+
+# ============================================================ Phase 2: H10
+def test_correlate_flags_nbr_lost_when_polled_router_loses_all_neighbors():
+    prev_detail = SourceDetail(
+        name="seed-a",
+        router_id=A,
+        neighbors=[
+            nbr(B, "Full", interface="eth1"),
+            nbr(C, "Full", interface="eth2"),
+        ],
+        neighbors_known=True,
+    )
+    curr_detail = SourceDetail(
+        name="seed-a",
+        router_id=A,
+        neighbors=[],
+        neighbors_known=True,
+    )
+    previous = graph_of(square(), [prev_detail])
+    current = graph_of(square(), [curr_detail])
+    report = correlate(current, [curr_detail], previous=previous)
+    lost = [f for f in report.findings if f.kind == NBR_LOST]
+    assert {(f.router, f.subject, f.severity) for f in lost} == {
+        (A, B, "critical"),
+        (A, C, "critical"),
+    }
+
+
+def test_correlate_does_not_flag_nbr_lost_when_seed_was_not_polled_for_neighbors():
+    prev_detail = SourceDetail(
+        name="seed-a",
+        router_id=A,
+        neighbors=[
+            nbr(B, "Full", interface="eth1"),
+            nbr(C, "Full", interface="eth2"),
+        ],
+        neighbors_known=True,
+    )
+    curr_detail = SourceDetail(
+        name="seed-a",
+        router_id=A,
+        neighbors=[],
+        neighbors_known=False,
+    )
+    previous = graph_of(square(), [prev_detail])
+    current = graph_of(square(), [curr_detail])
+    report = correlate(current, [curr_detail], previous=previous)
+    assert [f for f in report.findings if f.kind == NBR_LOST] == []

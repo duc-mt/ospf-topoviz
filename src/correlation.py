@@ -508,22 +508,29 @@ def neighbor_findings(graph: nx.DiGraph, detail: SourceDetail) -> list[Finding]:
 
 
 def flap_findings(
-    current: Sequence[dict], previous: Sequence[dict] | None
+    current: Sequence[dict],
+    previous: Sequence[dict] | None,
+    *,
+    current_polled: Sequence[str] | None = None,
+    previous_polled: Sequence[str] | None = None,
 ) -> list[Finding]:
     """Neighbour changes since the previous accepted run (state changes, lost and new neighbours).
 
     Only routers whose neighbour table was read in *both* runs are compared, so polling a different set
     of seeds does not look like a mass neighbour loss.
     """
-    if not previous:
+    if not previous and not previous_polled:
         return []
-    common = {r["router"] for r in current} & {r["router"] for r in previous}
+    prev_rows = previous or ()
+    cur_routers = {r["router"] for r in current} | set(current_polled or ())
+    prev_routers = {r["router"] for r in prev_rows} | set(previous_polled or ())
+    common = cur_routers & prev_routers
 
     def key(row: dict) -> tuple:
         return (row["router"], row["neighbor"], row.get("interface") or "")
 
     now = {key(r): r for r in current if r["router"] in common}
-    before = {key(r): r for r in previous if r["router"] in common}
+    before = {key(r): r for r in prev_rows if r["router"] in common}
     out: list[Finding] = []
     for k in sorted(
         set(now) | set(before),
@@ -1334,7 +1341,10 @@ def correlate(
                 report.rib_checks.append(check)
         if previous is not None:
             report.findings += flap_findings(
-                graph.graph.get("neighbors") or [], previous.graph.get("neighbors")
+                graph.graph.get("neighbors") or [],
+                previous.graph.get("neighbors"),
+                current_polled=graph.graph.get("neighbors_polled"),
+                previous_polled=previous.graph.get("neighbors_polled"),
             )
     report.findings.sort(
         key=lambda f: (
