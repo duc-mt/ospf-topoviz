@@ -162,6 +162,35 @@ def test_ios_ignores_non_ospf_routes_and_junk():
     assert parse_routes("ios", "") == [] and parse_routes("ios", "   \n") == []
 
 
+def test_malformed_cidr_in_routes_is_skipped_without_crashing():
+    ios_raw = (
+        "O        10.0.0.2/32 [110/2] via 10.12.0.2, 00:05:23, GigabitEthernet0/1\n"
+        "O        10.300.0.0/24 [110/20] via 10.12.0.2, 00:05:23, GigabitEthernet0/1\n"
+        "                     [110/20] via 10.13.0.3, 00:05:23, GigabitEthernet0/2\n"
+        "O        10.1.0.0/99 [110/20] via 10.12.0.2, 00:05:23, GigabitEthernet0/1\n"
+    )
+    nxos_raw = (
+        "10.300.0.0/24, ubest/mbest: 1/0\n"
+        "    *via 10.12.0.2, Eth1/1, [110/20], 00:05:23, ospf-1, intra\n"
+        "10.1.0.0/99, ubest/mbest: 1/0\n"
+        "    *via 10.12.0.2, Eth1/1, [110/20], 00:05:23, ospf-1, intra\n"
+        "10.0.0.2/32, ubest/mbest: 1/0\n"
+        "    *via 10.12.0.2, Eth1/1, [110/41], 00:05:23, ospf-1, intra\n"
+    )
+    junos_raw = (
+        "10.300.0.0/24      *[OSPF/10] 00:05:23, metric 1\n"
+        "                    >  to 10.12.0.2 via ge-0/0/0.0\n"
+        "10.1.0.0/99        *[OSPF/10] 00:05:23, metric 1\n"
+        "                    >  to 10.12.0.2 via ge-0/0/0.0\n"
+        "10.0.0.2/32        *[OSPF/10] 00:05:23, metric 1\n"
+        "                    >  to 10.12.0.2 via ge-0/0/0.0\n"
+    )
+    for fmt, raw in (("ios", ios_raw), ("nxos", nxos_raw), ("junos", junos_raw)):
+        routes = _by_cidr(parse_routes(fmt, raw))
+        assert set(routes) == {"10.0.0.2/32"}
+        assert len(routes["10.0.0.2/32"].next_hops) == 1
+
+
 @pytest.mark.parametrize(
     "codes, expected",
     [

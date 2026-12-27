@@ -110,6 +110,14 @@ def _next_hop(text: str) -> NextHop | None:
     return NextHop(ip=ip, interface=interface)
 
 
+def _build_route_or_skip(cidr: str, *args, **kwargs) -> OSPFRoute | None:
+    try:
+        return OSPFRoute.from_cidr(cidr, *args, **kwargs)
+    except ValueError as exc:
+        logger.debug("Skipping malformed route prefix %r: %s", cidr, exc)
+        return None
+
+
 def _parse_code_style(raw: str, frr: bool) -> list[OSPFRoute]:
     routes: list[OSPFRoute] = []
     current: OSPFRoute | None = None
@@ -143,7 +151,7 @@ def _parse_code_style(raw: str, frr: bool) -> list[OSPFRoute]:
                 continue
             if _is_multicast(m.group("prefix")):
                 continue
-            route = OSPFRoute.from_cidr(
+            route = _build_route_or_skip(
                 f"{m.group('prefix')}/{length}",
                 _CODE_TYPES[kind],
                 metric=int(m.group("metric")),
@@ -152,6 +160,8 @@ def _parse_code_style(raw: str, frr: bool) -> list[OSPFRoute]:
                 if frr
                 else True,  # FRR marks the selected route with '>'
             )
+            if route is None:
+                continue
             if hop := _next_hop(m.group("rest")):
                 route.next_hops.append(hop)
             routes.append(route)
@@ -200,7 +210,7 @@ def _parse_nxos(raw: str, process_id: str | None) -> list[OSPFRoute]:
             continue
         route = routes.get(prefix)
         if route is None:
-            route = routes[prefix] = OSPFRoute.from_cidr(
+            route = _build_route_or_skip(
                 prefix,
                 route_type,
                 metric=metric,
@@ -208,6 +218,9 @@ def _parse_nxos(raw: str, process_id: str | None) -> list[OSPFRoute]:
                 distance=distance,
                 process_id=source.group(1),
             )
+            if route is None:
+                continue
+            routes[prefix] = route
         route.next_hops.append(hop)
     return list(routes.values())
 
@@ -242,7 +255,7 @@ def _parse_junos(raw: str) -> list[OSPFRoute]:
             metric = re.search(r"metric\s+(\d+)", tail)
             tag = re.search(r"tag\s+(\d+)", tail)
             preference = int(proto.group("pref"))
-            current = OSPFRoute.from_cidr(
+            current = _build_route_or_skip(
                 pending,
                 # Brief output does not say intra/inter (both are preference 10) or E1/E2 (both 150).
                 ROUTE_EXTERNAL if preference >= 150 else ROUTE_INTERNAL,
@@ -251,8 +264,10 @@ def _parse_junos(raw: str) -> list[OSPFRoute]:
                 distance=preference,
                 active=proto.group("flag") in ("*", "+"),
             )
-            routes.append(current)
             pending = None
+            if current is None:
+                continue
+            routes.append(current)
             continue
         if current is None:
             continue
