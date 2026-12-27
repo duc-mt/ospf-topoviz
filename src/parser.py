@@ -387,7 +387,7 @@ class OSPFParser(BaseParser):
             described.add((net_id, lsa.area))
             cls._note_age(nodes[net_id], lsa.age)
             for attached in lsa.attached:
-                if attached in dead_routers:
+                if (attached, lsa.area) in dead_routers:
                     continue
                 cls._upsert_node(nodes, attached, "router", lsa.area)
                 cls._add_edge(edges, net_id, attached, 0, "attachment", lsa.area)
@@ -551,13 +551,18 @@ class OSPFParser(BaseParser):
     def _split_flushing(
         cls, lsdb: Lsdb, limit: int
     ) -> tuple[
-        list[RouterLsa], list[NetworkLsa], list[dict], set[tuple[str, str]], set[str]
+        list[RouterLsa],
+        list[NetworkLsa],
+        list[dict],
+        set[tuple[str, str]],
+        set[tuple[str, str]],
     ]:
         """Separate the LSAs that are about to be flushed (age ``limit`` or more) from the live ones.
 
         Returns the live router and network LSAs, a description of what was left out, the Network
-        LSAs ``(node ID, area)`` and the routers that have *no* live LSA left (their links and
-        attachments are ignored too, just as SPF ignores links to a MaxAge LSA).
+        LSAs ``(node ID, area)`` and the router LSAs ``(router ID, area)`` that have *no* live copy
+        left in that area (links and attachments to them in that area are ignored too, just as SPF
+        ignores links to a MaxAge LSA).
         """
         if not limit:
             return lsdb.router_lsas, lsdb.network_lsas, [], set(), set()
@@ -567,10 +572,10 @@ class OSPFParser(BaseParser):
 
         live_r = [lsa for lsa in lsdb.router_lsas if not expiring(lsa)]
         live_n = [lsa for lsa in lsdb.network_lsas if not expiring(lsa)]
-        live_routers = {lsa.router_id for lsa in live_r}
+        live_routers = {(lsa.router_id, lsa.area) for lsa in live_r}
         live_nets = {(network_node_id(lsa.address), lsa.area) for lsa in live_n}
         left_out: list[dict] = []
-        dead_routers: set[str] = set()
+        dead_routers: set[tuple[str, str]] = set()
         dead_nets: set[tuple[str, str]] = set()
         for lsa in lsdb.router_lsas:
             if not expiring(lsa):
@@ -592,8 +597,9 @@ class OSPFParser(BaseParser):
                     "prefixes": prefixes,
                 }
             )
-            if lsa.router_id not in live_routers:
-                dead_routers.add(lsa.router_id)
+            key = (lsa.router_id, lsa.area)
+            if key not in live_routers:
+                dead_routers.add(key)
         for lsa in lsdb.network_lsas:
             if not expiring(lsa):
                 continue
@@ -630,13 +636,16 @@ class OSPFParser(BaseParser):
 
     @staticmethod
     def _points_at_flushing(
-        link, area: str, dead_nets: set[tuple[str, str]], dead_routers: set[str]
+        link,
+        area: str,
+        dead_nets: set[tuple[str, str]],
+        dead_routers: set[tuple[str, str]],
     ) -> bool:
         """True if a router's link leads to an LSA that is being flushed (OSPF's SPF skips such links)."""
         if link.kind == KIND_TRANSIT:
             return (network_node_id(link.link_id), area) in dead_nets
         if link.kind in (KIND_P2P, KIND_VIRTUAL):
-            return link.link_id in dead_routers
+            return (link.link_id, area) in dead_routers
         return False
 
     def _build(self, lsdb: Lsdb) -> dict[str, Any]:
