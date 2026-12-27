@@ -88,6 +88,9 @@ _OPAQUE_AREA_HDR = re.compile(
     r"(?:Opaque|Area\s+Opaque|Type-10\s+Opaque)[^\n(]*\(Area\s+([\d.]+)[^)]*\)",
     re.IGNORECASE,
 )
+_OPAQUE_TYPE = re.compile(
+    r"^\s*Opaque\s+Type\s*:\s*(?:.*?\((\d+)\)|(\d+))", re.IGNORECASE
+)
 _SUBTLV_HDR = re.compile(r"^\s*Sub-TLV\s+Type\s*:", re.IGNORECASE)
 _TE_LINK_ID = re.compile(rf"^\s*Link\s+ID\s*:\s*({_IP})", re.IGNORECASE)
 _TE_LOCAL_IP = re.compile(
@@ -497,7 +500,12 @@ def parse_cisco_style_opaque_te(
             lsa_type = cur.get("lsa_type", "").lower()
             adv = cur.get("adv") or ""
             link_id = cur.get("link_id") or ""
-            if "opaque" in lsa_type and adv and link_id:
+            opaque_type = cur.get("opaque_type")
+            lsa_id = cur.get("lsa_id") or ""
+            is_te_opaque = (opaque_type is None or opaque_type == 1) and (
+                not lsa_id or lsa_id.split(".", 1)[0] == "1"
+            )
+            if "opaque" in lsa_type and is_te_opaque and adv and link_id:
                 prios = cur.get("unreserved") or {}
                 unres = [prios.get(i, 0.0) for i in range(8)] if prios else []
                 results.append(
@@ -546,6 +554,10 @@ def parse_cisco_style_opaque_te(
             continue
         if m := _LS_TYPE.match(line):
             cur["lsa_type"] = m.group(1)
+        elif m := _LS_ID.match(line):
+            cur["lsa_id"] = m.group(1)
+        elif m := _OPAQUE_TYPE.match(line):
+            cur["opaque_type"] = int(m.group(1) or m.group(2))
         elif m := _ADV.match(line):
             cur["adv"] = m.group(1)
         elif m := _LS_SEQ.match(line):

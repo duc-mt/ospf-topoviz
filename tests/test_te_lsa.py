@@ -188,6 +188,78 @@ def test_malformed_opaque_te_lsa_is_skipped_without_failing_poll() -> None:
     assert CiscoStyleTextAdapter("VyOS/FRR").parse_opaque_te(bad_text, None) == []
 
 
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("1000000 kbits/sec", 1_000_000_000.0),
+        ("1000 Mbits/sec", 1_000_000_000.0),
+        ("10 Gbits/sec", 10_000_000_000.0),
+        ("125000000 Bps", 1_000_000_000.0),
+        ("125000000 B/s", 1_000_000_000.0),
+        ("1000000000 b/s", 1_000_000_000.0),
+        ("1000000000 bps", 1_000_000_000.0),
+        ("125000 kbytes/sec", 1_000_000_000.0),
+        ("125 Mbytes/sec", 1_000_000_000.0),
+        ("1.25 Gbytes/sec", 10_000_000_000.0),
+        ("1.25e+08 (bytes/sec)", 1_000_000_000.0),
+        ("8000Mbps", 8_000_000_000.0),
+        ("10Gbps", 10_000_000_000.0),
+        ("125000000", 1_000_000_000.0),
+        ("nan", None),
+        ("inf", None),
+        ("1e999", None),
+    ],
+)
+def test_parse_te_bandwidth_bps_units(text: str, expected: float | None) -> None:
+    from src.vendors.base import parse_te_bandwidth_bps
+
+    got = parse_te_bandwidth_bps(text)
+    if expected is None:
+        assert got is None
+    else:
+        assert got == pytest.approx(expected)
+
+
+def test_non_te_opaque_type_8_lsa_is_ignored_in_cisco_style_and_junos() -> None:
+    from src.vendors.genie_junos import parse_junos_opaque_te_text
+
+    frr_raw = (SAMPLES_VYOS / "opaque_te_lsdb.txt").read_text(encoding="utf-8")
+    _, second_block = frr_raw.split(
+        "  LS age: 120\n  Options: 0x2  : *|-|-|-|-|-|E|-\n  LS Type: Opaque Area Link\n  Link State ID: 1.0.0.1",
+        1,
+    )
+    type8_block = (
+        "  LS age: 120\n  Options: 0x2  : *|-|-|-|-|-|E|-\n"
+        "  LS Type: Opaque Area Link\n  Link State ID: 8.0.0.1"
+        + second_block.replace(
+            "Opaque Type: Traffic Engineering (1)", "Opaque Type: 8"
+        ).replace("Traffic Engineering Metric: 15", "Traffic Engineering Metric: 99")
+    )
+    frr_lsas = CiscoStyleTextAdapter("VyOS/FRR").parse_opaque_te(
+        frr_raw + "\n" + type8_block, None
+    )
+    assert len(frr_lsas) == 1
+    assert frr_lsas[0].te_metric == 15
+
+    junos_text = """
+    OSPF database, Area 0.0.0.0
+ Type       ID               Adv Rtr           Seq      Age  Opt  Cksum  Len
+OpaqArea   1.0.0.5          10.0.0.5         0x80000004  120 0x22 0x1234 108
+  Link (2), length 96:
+    Link type (1), length 1: PointToPoint (1)
+    Link ID (2), length 4: 10.0.0.6
+    Traffic engineering metric (5), length 4: 30
+OpaqArea   8.0.0.1          10.0.0.5         0x80000005  120 0x22 0x5678 108
+  Link (2), length 96:
+    Link type (1), length 1: PointToPoint (1)
+    Link ID (2), length 4: 10.0.0.6
+    Traffic engineering metric (5), length 4: 99
+"""
+    junos_lsas = parse_junos_opaque_te_text(junos_text)
+    assert len(junos_lsas) == 1
+    assert junos_lsas[0].te_metric == 30
+
+
 def test_te_attaches_to_matching_parallel_link_by_local_ip() -> None:
     from src.vendors.base import KIND_P2P, LinkRecord, RouterLsa
 
