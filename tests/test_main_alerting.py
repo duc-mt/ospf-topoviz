@@ -472,3 +472,65 @@ def test_legacy_guard_and_visual_config_aliases_fallback() -> None:
     vis_cfg = VisualOptions.from_settings({"direction": "LR", "show_addresses": False})
     assert vis_cfg.rankdir == "LR"
     assert vis_cfg.show_interfaces is False
+
+
+def test_dry_run_pipeline_does_not_dispatch_alerts(tmp_path, monkeypatch) -> None:
+    cfg = tmp_path / "settings.yaml"
+    cfg.write_text("alerting:\n  enabled: true\n", encoding="utf-8")
+    monkeypatch.setattr(cli, "DATA_DIR", tmp_path / "data")
+    mock_notifier = MagicMock(spec=TelegramNotifier)
+    mock_notifier.config = TelegramConfig(
+        enabled=True,
+        bot_token="test_tok",
+        chat_id="123456",
+        min_severity="warning",
+    )
+    mock_notifier.send_alert.return_value = True
+
+    rc = cli.run(
+        cli.parse_args(
+            [
+                "--config",
+                str(cfg),
+                "--replay",
+                "samples/vyos",
+                "--dry-run",
+                "--output",
+                str(tmp_path / "topology.html"),
+            ]
+        ),
+        notifier=mock_notifier,
+    )
+    assert rc == cli.EXIT_OK
+    assert not mock_notifier.send_alert.called
+
+
+def test_dispatch_alerts_distinguishes_dry_run_from_guard_tripped() -> None:
+    mock_notifier = MagicMock(spec=TelegramNotifier)
+    mock_notifier.config = TelegramConfig(
+        enabled=True,
+        bot_token="test_tok",
+        chat_id="123456",
+        min_severity="warning",
+    )
+    mock_notifier.send_alert.return_value = True
+    graph = {"nodes": [{"id": "1.1.1.1"}], "edges": []}
+
+    dry_diff = TopologyDiff(baseline_updated=False, suspect_reasons=[])
+    cli.dispatch_alerts(settings={}, diff=dry_diff, graph=graph, notifier=mock_notifier)
+    dry_kwargs = mock_notifier.send_alert.call_args.kwargs
+    assert dry_kwargs.get("level") == "info"
+    assert dry_kwargs.get("title") == "OSPF Topology In Sync"
+    assert "guard threshold tripped" not in dry_kwargs.get("message", "")
+
+    mock_notifier.send_alert.reset_mock()
+    guard_diff = TopologyDiff(
+        baseline_updated=False, suspect_reasons=["lost 50% of nodes"]
+    )
+    cli.dispatch_alerts(
+        settings={}, diff=guard_diff, graph=graph, notifier=mock_notifier
+    )
+    assert mock_notifier.send_alert.called
+    kwargs = mock_notifier.send_alert.call_args.kwargs
+    assert kwargs.get("level") == "critical"
+    assert "guard threshold tripped" in kwargs.get("message", "")

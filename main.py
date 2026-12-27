@@ -856,15 +856,16 @@ def _run_pipeline(
         print(f" Explorer  : {page.render(graph, diff, trace=trace)}")
     print()
 
-    # 5. Dispatch alerts and event exporters if configured
-    dispatch_alerts(
-        settings,
-        diff,
-        graph,
-        image_path=str(image) if image else None,
-        notifier=notifier,
-        events=engine.last_events,
-    )
+    # 5. Dispatch alerts and event exporters if configured (never on --dry-run)
+    if not args.dry_run:
+        dispatch_alerts(
+            settings,
+            diff,
+            graph,
+            image_path=str(image) if image else None,
+            notifier=notifier,
+            events=engine.last_events,
+        )
 
     if args.dry_run:
         return (
@@ -1030,13 +1031,10 @@ def dispatch_alerts(
     warning_findings = [f for f in findings if _finding_severity(f) == "warning"]
     has_anomalies = bool(critical_findings or warning_findings)
 
-    # Only send alert if there are actionable anomalies, state diffs, or unverified links
-    if changes or has_anomalies or not diff.baseline_updated:
-        level = (
-            "critical"
-            if (critical_findings or not diff.baseline_updated)
-            else "warning"
-        )
+    guard_tripped = bool(diff.suspect_reasons) and not diff.baseline_updated
+    # Only send alert if there are actionable anomalies, state diffs, or a guard rejection
+    if changes or has_anomalies or guard_tripped:
+        level = "critical" if (critical_findings or guard_tripped) else "warning"
         title = (
             "OSPF Topology Anomaly Detected"
             if has_anomalies
@@ -1044,7 +1042,7 @@ def dispatch_alerts(
         )
 
         summary_lines = []
-        if not diff.baseline_updated:
+        if guard_tripped:
             summary_lines.append("⚠️ Baseline NOT updated (guard threshold tripped)")
         if changes:
             summary_lines.append("Topology diff: " + ", ".join(changes))
