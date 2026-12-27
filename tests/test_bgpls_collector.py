@@ -23,12 +23,16 @@ def _tlv(t: int, v: bytes) -> bytes:
 
 def _build_bgpls_wire_update() -> bytes:
     # Node NLRI (type 1, len): proto=3 (OSPFv2), id=0, Local Node Desc TLV 256 (Area 0.0.0.0 + Router-ID 10.0.0.1)
-    node_desc = _tlv(514, socket.inet_aton("0.0.0.0")) + _tlv(515, socket.inet_aton("10.0.0.1"))
+    node_desc = _tlv(514, socket.inet_aton("0.0.0.0")) + _tlv(
+        515, socket.inet_aton("10.0.0.1")
+    )
     node_body = struct.pack(">BQ", 3, 0) + _tlv(256, node_desc)
     node_nlri = struct.pack(">HH", 1, len(node_body)) + node_body
 
     # Link NLRI (type 2): R1 (10.0.0.1) -> R2 (10.0.0.2)
-    r2_desc = _tlv(514, socket.inet_aton("0.0.0.0")) + _tlv(515, socket.inet_aton("10.0.0.2"))
+    r2_desc = _tlv(514, socket.inet_aton("0.0.0.0")) + _tlv(
+        515, socket.inet_aton("10.0.0.2")
+    )
     link_body = (
         struct.pack(">BQ", 3, 0)
         + _tlv(256, node_desc)
@@ -39,7 +43,11 @@ def _build_bgpls_wire_update() -> bytes:
     link_nlri = struct.pack(">HH", 2, len(link_body)) + link_body
 
     # MP_REACH_NLRI (attr 14, extended-length flag 0x90): AFI=16388, SAFI=71, NH len=4 (192.0.2.1), reserved=0
-    mp_reach_val = struct.pack(">HBB4sB", 16388, 71, 4, socket.inet_aton("192.0.2.1"), 0) + node_nlri + link_nlri
+    mp_reach_val = (
+        struct.pack(">HBB4sB", 16388, 71, 4, socket.inet_aton("192.0.2.1"), 0)
+        + node_nlri
+        + link_nlri
+    )
     mp_reach_attr = struct.pack(">BBH", 0x90, 14, len(mp_reach_val)) + mp_reach_val
 
     # BGP-LS Attribute (attr 29, optional transitive flag 0xC0): IGP Metric TLV 1095 (cost=15) + SRLG TLV 1096 ([100])
@@ -70,7 +78,9 @@ def test_bgpls_wire_open_keepalive_and_mp_reach_update_decodes_and_emits_lsdb() 
     collector = BgpLsCollector(cfg, on_lsdb=on_lsdb)
     collector.start()
     try:
-        with socket.create_connection(("127.0.0.1", collector.server_port), timeout=3.0) as sock:
+        with socket.create_connection(
+            ("127.0.0.1", collector.server_port), timeout=3.0
+        ) as sock:
             sock.sendall(encode_bgp_open(asn=65002, hold_time=90, router_id="10.0.0.1"))
             hdr = sock.recv(19)
             assert len(hdr) == 19 and hdr[18] == 1  # OPEN
@@ -90,7 +100,9 @@ def test_bgpls_wire_open_keepalive_and_mp_reach_update_decodes_and_emits_lsdb() 
     assert any(te.srlgs == [100] for te in lsdb.te_lsas)
 
 
-def test_startup_settle_window_builds_initial_baseline_without_spurious_events() -> None:
+def test_startup_settle_window_builds_initial_baseline_without_spurious_events() -> (
+    None
+):
     emitted: list[Lsdb] = []
     done = threading.Event()
 

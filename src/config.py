@@ -271,16 +271,24 @@ class ServerOptions:
 
         host = str(pick("host", cls.host)).strip()
         if not _HOST.match(host):
-            raise ConfigError(f"server.host {host!r} is not a valid host name or IP address")
+            raise ConfigError(
+                f"server.host {host!r} is not a valid host name or IP address"
+            )
         try:
             chosen_port = int(port if port is not None else pick("port", cls.port))
             interval = int(pick("poll_interval", cls.poll_interval))
         except (TypeError, ValueError) as exc:
-            raise ConfigError(f"server port and poll_interval must be whole numbers ({exc})") from exc
+            raise ConfigError(
+                f"server port and poll_interval must be whole numbers ({exc})"
+            ) from exc
         if not 0 <= chosen_port <= 65535:
-            raise ConfigError(f"The server port must be between 0 and 65535, got {chosen_port}")
+            raise ConfigError(
+                f"The server port must be between 0 and 65535, got {chosen_port}"
+            )
         if interval < 0:
-            raise ConfigError("server.poll_interval must not be negative (0 = poll only on request)")
+            raise ConfigError(
+                "server.poll_interval must not be negative (0 = poll only on request)"
+            )
         return cls(host=host, port=chosen_port, poll_interval=interval)
 
 
@@ -449,4 +457,3 @@ def get_alerting_config(settings: dict[str, Any] | None) -> dict[str, Any]:
     if not isinstance(alerting, dict):
         return {}
     return alerting
-

@@ -211,9 +211,7 @@ def filter_diff_by_area(
             if area_key(r.get("area")) == wanted
             or (not r.get("area") and r.get("router") in nodes)
         ],
-        changed_te=[
-            r for r in diff.changed_te if area_key(r.get("area")) == wanted
-        ],
+        changed_te=[r for r in diff.changed_te if area_key(r.get("area")) == wanted],
         findings=[f for f in diff.findings if f.get("router") in nodes],
         rib_checks=[c for c in diff.rib_checks if c.get("router") in nodes],
     )
@@ -451,9 +449,7 @@ class HistoryStore:
                 prev_row = conn.execute(
                     "SELECT findings FROM runs ORDER BY seq DESC LIMIT 1"
                 ).fetchone()
-                prev_findings = (
-                    json.loads(prev_row["findings"]) if prev_row else []
-                )
+                prev_findings = json.loads(prev_row["findings"]) if prev_row else []
                 generated_events = diff_to_events(
                     diff, graph, run_id, stamp, prev_findings=prev_findings
                 )
@@ -684,7 +680,14 @@ class HistoryStore:
                 key = dt.replace(minute=0, second=0, microsecond=0).isoformat()
             entry = buckets.setdefault(
                 key,
-                {"ts": key, "total": 0, "up": 0, "down": 0, "changed": 0, "critical": 0},
+                {
+                    "ts": key,
+                    "total": 0,
+                    "up": 0,
+                    "down": 0,
+                    "changed": 0,
+                    "critical": 0,
+                },
             )
             entry["total"] += 1
             st = str(row["object_status"] or "")
@@ -1245,7 +1248,9 @@ class GraphEngine:
         if self.last_run_id and self.history is not None:
             raw_events, _ = self.history.query_events(limit=500)
             self.last_events = [
-                TopologyEvent(**e) for e in raw_events if e["run_id"] == self.last_run_id
+                TopologyEvent(**e)
+                for e in raw_events
+                if e["run_id"] == self.last_run_id
             ]
         else:
             self.last_events = diff_to_events(

@@ -706,7 +706,9 @@ class WebApp:
         try:
             payload = json.loads(body.decode("utf-8"))
         except (UnicodeDecodeError, ValueError) as exc:
-            raise ApiError(HTTPStatus.BAD_REQUEST, f"invalid JSON payload: {exc}") from None
+            raise ApiError(
+                HTTPStatus.BAD_REQUEST, f"invalid JSON payload: {exc}"
+            ) from None
         try:
             result = self.ingest.submit(payload)
         except ValueError as exc:

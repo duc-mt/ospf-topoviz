@@ -184,10 +184,14 @@ def diff_to_events(
         router = str(p.get("router") or "")
         if act == "added":
             etype, status, sev = "network_up", "up", "info"
-            msg = f"Prefix advertised: {prefix} ({p.get('kind', 'prefix')}) via {router}"
+            msg = (
+                f"Prefix advertised: {prefix} ({p.get('kind', 'prefix')}) via {router}"
+            )
         elif act == "removed":
             etype, status, sev = "network_down", "down", "warning"
-            msg = f"Prefix withdrawn: {prefix} ({p.get('kind', 'prefix')}) from {router}"
+            msg = (
+                f"Prefix withdrawn: {prefix} ({p.get('kind', 'prefix')}) from {router}"
+            )
         else:
             etype, status, sev = "network_cost_changed", "changed", "info"
             msg = f"Prefix cost changed: {prefix} via {router} ({p.get('old_metric')} -> {p.get('new_metric')})"

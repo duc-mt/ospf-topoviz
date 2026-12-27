@@ -13,12 +13,20 @@ from src.realtime.syslog_trigger import (
 )
 
 
-def test_matcher_identifies_cisco_frr_junos_and_huawei_ospf_events_and_ignores_noise() -> None:
+def test_matcher_identifies_cisco_frr_junos_and_huawei_ospf_events_and_ignores_noise() -> (
+    None
+):
     matcher = OspfSyslogMatcher()
-    assert matcher.matches("<189> %OSPF-5-ADJCHG: Process 1, Nbr 10.0.0.2 on Gi0/1 from FULL to DOWN")
+    assert matcher.matches(
+        "<189> %OSPF-5-ADJCHG: Process 1, Nbr 10.0.0.2 on Gi0/1 from FULL to DOWN"
+    )
     assert matcher.matches("<188> %OSPF-4-ERRRCV: Received invalid packet")
-    assert matcher.matches("2026-11-21 ospfd[1234]: nsm_change_state(10.0.0.2, Full -> Deleted)")
-    assert matcher.matches("RPD_OSPF_NBRDOWN: OSPF neighbor 10.1.1.2 (ge-0/0/0) state changed from Full to Down")
+    assert matcher.matches(
+        "2026-11-21 ospfd[1234]: nsm_change_state(10.0.0.2, Full -> Deleted)"
+    )
+    assert matcher.matches(
+        "RPD_OSPF_NBRDOWN: OSPF neighbor 10.1.1.2 (ge-0/0/0) state changed from Full to Down"
+    )
     assert matcher.matches("OSPF/4/NBR_CHG: Neighbor 10.0.0.2 changed state")
     assert not matcher.matches("sshd[221]: Accepted publickey for admin from 10.0.0.50")
     assert not matcher.matches("%SYS-5-CONFIG_I: Configured from console by admin")

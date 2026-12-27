@@ -48,8 +48,12 @@ def _base_graph() -> nx.DiGraph:
         mask="255.255.255.0",
         prefix="10.12.0.0/24",
     )
-    g.add_edge("10.0.0.1", "net-10.12.0.1", metric=10, area="0.0.0.0", link_type="transit")
-    g.add_edge("net-10.12.0.1", "10.0.0.1", metric=0, area="0.0.0.0", link_type="attachment")
+    g.add_edge(
+        "10.0.0.1", "net-10.12.0.1", metric=10, area="0.0.0.0", link_type="transit"
+    )
+    g.add_edge(
+        "net-10.12.0.1", "10.0.0.1", metric=0, area="0.0.0.0", link_type="attachment"
+    )
     return g
 
 
@@ -111,9 +115,7 @@ def test_stub_transit_and_external_prefix_diffs(tmp_path) -> None:
 
     diff = engine.compare(old, new)
     assert diff.has_changes is True
-    by_key = {
-        (c["action"], c["kind"], c["prefix"]): c for c in diff.changed_prefixes
-    }
+    by_key = {(c["action"], c["kind"], c["prefix"]): c for c in diff.changed_prefixes}
     assert ("changed", "stub", "10.1.0.0/24") in by_key
     assert by_key[("changed", "stub", "10.1.0.0/24")]["old_metric"] == 10
     assert by_key[("changed", "stub", "10.1.0.0/24")]["new_metric"] == 25
@@ -129,7 +131,9 @@ def test_stub_transit_and_external_prefix_diffs(tmp_path) -> None:
     assert table is not None and "PREFIX" in table
 
     scene = build_scene(new, diff)
-    assert scene["diagnostics"]["changes"]["prefixChanges"] == len(diff.changed_prefixes)
+    assert scene["diagnostics"]["changes"]["prefixChanges"] == len(
+        diff.changed_prefixes
+    )
 
 
 def test_filter_diff_by_area_scopes_flags_and_prefixes() -> None:
@@ -138,12 +142,36 @@ def test_filter_diff_by_area_scopes_flags_and_prefixes() -> None:
     diff = TopologyDiff(
         baseline_available=True,
         changed_node_flags=[
-            {"id": "10.0.0.1", "attribute": "max_metric", "old": False, "new": True, "areas": ["0.0.0.0"]},
-            {"id": "10.0.0.3", "attribute": "abr", "old": False, "new": True, "areas": ["0.0.0.1"]},
+            {
+                "id": "10.0.0.1",
+                "attribute": "max_metric",
+                "old": False,
+                "new": True,
+                "areas": ["0.0.0.0"],
+            },
+            {
+                "id": "10.0.0.3",
+                "attribute": "abr",
+                "old": False,
+                "new": True,
+                "areas": ["0.0.0.1"],
+            },
         ],
         changed_prefixes=[
-            {"action": "added", "prefix": "10.1.0.0/24", "router": "10.0.0.1", "kind": "stub", "area": "0.0.0.0"},
-            {"action": "added", "prefix": "10.2.0.0/24", "router": "10.0.0.2", "kind": "stub", "area": "0.0.0.1"},
+            {
+                "action": "added",
+                "prefix": "10.1.0.0/24",
+                "router": "10.0.0.1",
+                "kind": "stub",
+                "area": "0.0.0.0",
+            },
+            {
+                "action": "added",
+                "prefix": "10.2.0.0/24",
+                "router": "10.0.0.2",
+                "kind": "stub",
+                "area": "0.0.0.1",
+            },
         ],
     )
     scoped = filter_diff_by_area(diff, "0.0.0.0", view)

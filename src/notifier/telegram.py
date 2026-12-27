@@ -69,9 +69,7 @@ class TelegramConfig:
         chat_id_val = _env_or_val("TELEGRAM_CHAT_ID", data.get("chat_id"), "")
         chat_id = str(chat_id_val).strip() if chat_id_val != "" else ""
 
-        thread_id_val = _env_or_val(
-            "TELEGRAM_MESSAGE_THREAD_ID", data.get("thread_id")
-        )
+        thread_id_val = _env_or_val("TELEGRAM_MESSAGE_THREAD_ID", data.get("thread_id"))
         thread_id: int | None = None
         if thread_id_val is not None and str(thread_id_val).strip() != "":
             try:
@@ -386,7 +384,9 @@ class TelegramNotifier(BaseNotifier):
                 mime = mime or "application/octet-stream"
                 file_bytes = valid_attachment.read_bytes()
 
-                is_image = mime.startswith("image/") and valid_attachment.suffix.lower() in (
+                is_image = mime.startswith(
+                    "image/"
+                ) and valid_attachment.suffix.lower() in (
                     ".png",
                     ".jpg",
                     ".jpeg",

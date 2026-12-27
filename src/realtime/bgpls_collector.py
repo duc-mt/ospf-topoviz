@@ -51,7 +51,9 @@ def encode_bgp_open(asn: int, hold_time: int, router_id: str) -> bytes:
     return encode_bgp_message(MSG_OPEN, body)
 
 
-def _parse_path_attributes(buf: bytes) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+def _parse_path_attributes(
+    buf: bytes,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     reach_nlris: list[dict[str, Any]] = []
     unreach_nlris: list[dict[str, Any]] = []
     ls_attrs: dict[str, Any] = {}
@@ -188,7 +190,10 @@ class BgpLsCollector:
             except OSError:
                 break
             threading.Thread(
-                target=self._handle_peer, args=(conn, addr), name=f"bgpls-{addr[0]}", daemon=True
+                target=self._handle_peer,
+                args=(conn, addr),
+                name=f"bgpls-{addr[0]}",
+                daemon=True,
             ).start()
 
     @staticmethod

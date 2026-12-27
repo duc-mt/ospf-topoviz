@@ -652,7 +652,6 @@ def env(monkeypatch, tmp_path):
 
     monkeypatch.setattr(main.TopologyVisualizer, "render", render)
 
-
     def write_config(seeds=None, **top):
         settings = {
             "seeds": {

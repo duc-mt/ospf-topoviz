@@ -71,7 +71,9 @@ def check_dbd_mtu(
     }
 
 
-def check_gre_conntrack(conntrack_output: str, peer_ip: str | None = None) -> dict[str, Any]:
+def check_gre_conntrack(
+    conntrack_output: str, peer_ip: str | None = None
+) -> dict[str, Any]:
     """Detect stale [UNREPLIED] or ASSURED-less GRE conntrack entries blocking return OSPF."""
     lines = [
         line.strip()
@@ -95,7 +97,9 @@ def check_gre_conntrack(conntrack_output: str, peer_ip: str | None = None) -> di
     }
 
 
-def check_iptables_rules(iptables_save_output: str, iface: str = "gre1") -> dict[str, Any]:
+def check_iptables_rules(
+    iptables_save_output: str, iface: str = "gre1"
+) -> dict[str, Any]:
     """Verify host firewall allows GRE (proto 47) and OSPF (proto 89) traffic."""
     text = iptables_save_output or ""
     has_gre = ("-p gre" in text) or ("-p 47" in text) or (iface in text)
@@ -120,7 +124,9 @@ def _safe_cmd(cmd: list[str]) -> str:
     if exe is None:
         return ""
     try:
-        return subprocess.check_output(cmd, text=True, timeout=5, stderr=subprocess.DEVNULL)
+        return subprocess.check_output(
+            cmd, text=True, timeout=5, stderr=subprocess.DEVNULL
+        )
     except (OSError, subprocess.SubprocessError):
         return ""
 
@@ -136,8 +142,12 @@ def run_passive_doctor(
     """Run passive OSPF sidecar checks (skips GRE conntrack/iptables checks in ``macvlan`` mode)."""
     if peer_ip:
         ipaddress.ip_address(peer_ip)
-    checks: list[dict[str, Any]] = [check_dbd_mtu(local_mtu=local_mtu, dbd_packet=dbd_packet)]
+    checks: list[dict[str, Any]] = [
+        check_dbd_mtu(local_mtu=local_mtu, dbd_packet=dbd_packet)
+    ]
     if mode.lower() == "gre":
-        checks.append(check_gre_conntrack(_safe_cmd(["conntrack", "-L", "-p", "gre"]), peer_ip))
+        checks.append(
+            check_gre_conntrack(_safe_cmd(["conntrack", "-L", "-p", "gre"]), peer_ip)
+        )
         checks.append(check_iptables_rules(_safe_cmd(["iptables-save"]), iface))
     return checks

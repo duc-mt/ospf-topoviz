@@ -78,7 +78,9 @@ def test_doctor_macvlan_mode_skips_gre_conntrack_and_iptables_checks(capsys) -> 
     assert "gre_conntrack" not in names
     assert "iptables_gre" not in names
 
-    code = main.main(["--doctor-passive", "--passive-mode", "macvlan", "--iface", "eth1"])
+    code = main.main(
+        ["--doctor-passive", "--passive-mode", "macvlan", "--iface", "eth1"]
+    )
     assert code == main.EXIT_OK
     out = capsys.readouterr().out
     assert "macvlan" in out.lower()

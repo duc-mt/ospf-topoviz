@@ -41,7 +41,11 @@ class NotifierDispatcher:
             alerting = {}
 
         if telegram is None:
-            tg_dict = dict(alerting.get("telegram") or {}) if isinstance(alerting.get("telegram"), dict) else {}
+            tg_dict = (
+                dict(alerting.get("telegram") or {})
+                if isinstance(alerting.get("telegram"), dict)
+                else {}
+            )
             for key in ("enabled", "min_severity", "cooldown_seconds"):
                 if key in alerting and key not in tg_dict:
                     tg_dict[key] = alerting[key]
@@ -109,7 +113,9 @@ class NotifierDispatcher:
                     metadata=metadata,
                 )
             except Exception as exc:  # noqa: BLE001 - sink failure must never abort sibling sinks
-                logger.warning("Notification sink %s failed: %s", type(sink).__name__, exc)
+                logger.warning(
+                    "Notification sink %s failed: %s", type(sink).__name__, exc
+                )
 
     def export_events(self, events: Sequence[TopologyEvent]) -> None:
         """Push accepted ``TopologyEvent`` items to Loki, Zabbix Trapper, and JSONL logs."""

@@ -101,7 +101,9 @@ def test_p2p_links_have_a_end_per_direction():
 
 def test_parallel_links_are_drawn_as_one_with_a_count_and_a_breakdown():
     g = realistic()
-    g.edges[f"{P}1", f"{P}4"]["parallel_links"] = [{"metric": 50, "interface_address": "10.9.9.1"}]
+    g.edges[f"{P}1", f"{P}4"]["parallel_links"] = [
+        {"metric": 50, "interface_address": "10.9.9.1"}
+    ]
     link = by_id(build_scene(g, TopologyDiff())["links"])[f"{P}1|{P}4"]
     assert link["parallel"] == 2 and [m["metric"] for m in link["members"]] == [1, 50]
     assert link["members"][1]["ip"] == "10.9.9.1"
@@ -348,7 +350,9 @@ def test_the_page_needs_no_network():
     assert "XMLHttpRequest" not in page and "WebSocket" not in page
     targets = re.findall(r"fetch\(\s*['\"]([^'\"]*)['\"]", page)
     assert targets and all(t.startswith("api/") for t in targets)
-    assert page.count("fetch(") == len(targets)  # no fetch of a computed or absolute URL
+    assert page.count("fetch(") == len(
+        targets
+    )  # no fetch of a computed or absolute URL
     assert "/^https?:$/.test(location.protocol)" in page
 
 
@@ -421,7 +425,6 @@ def test_output_html_writes_only_the_explorer(cli, tmp_path, capsys):
     assert str(target) in capsys.readouterr().out and not list(
         (tmp_path / "out").glob("*.png")
     )
-
 
 
 def test_default_run_writes_both_diagram_and_explorer(

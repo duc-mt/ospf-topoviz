@@ -451,7 +451,9 @@ def test_settings_example_parses_cleanly_into_guard_and_visual_options() -> None
     vis_cfg = VisualOptions.from_settings(raw.get("visualization"))
 
     assert "min_node_retention" in (raw.get("guard") or {})
-    assert guard_cfg.min_node_retention == pytest.approx(raw["guard"]["min_node_retention"])
+    assert guard_cfg.min_node_retention == pytest.approx(
+        raw["guard"]["min_node_retention"]
+    )
     assert "rankdir" in (raw.get("visualization") or {})
     assert vis_cfg.rankdir == raw["visualization"]["rankdir"]
     assert "show_interfaces" in (raw.get("visualization") or {})

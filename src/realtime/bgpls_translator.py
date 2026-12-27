@@ -68,7 +68,9 @@ class BgplsConfig:
             router_id=str(section.get("router_id") or "192.0.2.100"),
             settle_seconds=max(0.0, float(section.get("settle_seconds", 2.0))),
             hold_time=int(section.get("hold_time", 90)),
-            peers=[dict(p) for p in (section.get("peers") or ()) if isinstance(p, dict)],
+            peers=[
+                dict(p) for p in (section.get("peers") or ()) if isinstance(p, dict)
+            ],
         )
 
 
@@ -171,8 +173,7 @@ def decode_bgpls_attr(buf: bytes) -> dict[str, Any]:
             out["igp_metric"] = int.from_bytes(val, "big")
         elif t == 1096 and len(val) >= 4:
             srlgs = [
-                struct.unpack_from(">I", val, i)[0]
-                for i in range(0, len(val) - 3, 4)
+                struct.unpack_from(">I", val, i)[0] for i in range(0, len(val) - 3, 4)
             ]
             out["srlgs"] = sorted(set(srlgs))
         elif t == 1155 and len(val) == 4:
@@ -216,7 +217,9 @@ class BgpLsState:
             int(px.get("ospf_route_type") or _OSPF_ROUTE_INTRA),
         )
 
-    def apply_reach(self, nlri: dict[str, Any], attrs: dict[str, Any] | None = None) -> bool:
+    def apply_reach(
+        self, nlri: dict[str, Any], attrs: dict[str, Any] | None = None
+    ) -> bool:
         """Apply one advertised BGP-LS NLRI + attributes; ignores non-OSPFv2 entries."""
         if int(nlri.get("protocol_id") or 0) != PROTOCOL_OSPFV2:
             return False
@@ -284,7 +287,14 @@ class BgpLsState:
             rlsa.asbr = rlsa.asbr or bool(rec.get("asbr", False))
             rlsa.max_metric = rlsa.max_metric or bool(rec.get("overload", False))
 
-        te_keys = ("te_metric", "max_bw_bps", "max_reservable_bw_bps", "unreserved_bw_bps", "admin_groups", "srlgs")
+        te_keys = (
+            "te_metric",
+            "max_bw_bps",
+            "max_reservable_bw_bps",
+            "unreserved_bw_bps",
+            "admin_groups",
+            "srlgs",
+        )
         for (area, lrid, rrid, r_pnode, local_ip, remote_ip), rec in self.links.items():
             rlsa = get_router(lrid, area)
             metric = rec.get("igp_metric")
@@ -333,7 +343,9 @@ class BgpLsState:
                 )
 
         for (area, rid, cidr, rtype), rec in self.prefixes.items():
-            metric = int(rec.get("prefix_metric") if rec.get("prefix_metric") is not None else 1)
+            metric = int(
+                rec.get("prefix_metric") if rec.get("prefix_metric") is not None else 1
+            )
             if rtype == _OSPF_ROUTE_INTRA:
                 try:
                     net = ipaddress.IPv4Network(cidr, strict=False)
@@ -350,12 +362,20 @@ class BgpLsState:
             elif rtype in (_OSPF_ROUTE_EXT1, _OSPF_ROUTE_EXT2):
                 mtype = "E1" if rtype == _OSPF_ROUTE_EXT1 else "E2"
                 lsdb.external_lsas.append(
-                    ExternalLsa(adv_router=rid, prefix=cidr, metric=metric, metric_type=mtype)
+                    ExternalLsa(
+                        adv_router=rid, prefix=cidr, metric=metric, metric_type=mtype
+                    )
                 )
             elif rtype in (_OSPF_ROUTE_NSSA1, _OSPF_ROUTE_NSSA2):
                 mtype = "N1" if rtype == _OSPF_ROUTE_NSSA1 else "N2"
                 lsdb.nssa_lsas.append(
-                    ExternalLsa(adv_router=rid, prefix=cidr, metric=metric, metric_type=mtype, area=area)
+                    ExternalLsa(
+                        adv_router=rid,
+                        prefix=cidr,
+                        metric=metric,
+                        metric_type=mtype,
+                        area=area,
+                    )
                 )
 
         lsdb.router_lsas = list(routers_by_key.values())

@@ -163,7 +163,6 @@ def render_table(
                 row_cells.append(f" {aligned_txt} ")
             lines.append("│" + "│".join(row_cells) + "│")
 
-
     # Bottom border
     lines.append(border("╰", "┴", "╯"))
     return "\n".join(lines)
@@ -393,13 +392,17 @@ def render_diff_table(diff, max_rows: int = 12) -> str | None:
             kind = f"{kind}/{p['subtype']}"
         if act == "added":
             act_col, badge, st_col = "✚ PREFIX", "✚ ADDED", ANSI_CYAN
-            detail = f"{kind}, cost {p.get('new_metric', '?')} via {p.get('router', '?')}"
+            detail = (
+                f"{kind}, cost {p.get('new_metric', '?')} via {p.get('router', '?')}"
+            )
         elif act == "removed":
             act_col, badge, st_col = "✖ PREFIX", "✖ REMOVED", ANSI_RED
             detail = f"{kind}, old cost {p.get('old_metric', '?')} via {p.get('router', '?')}"
         else:
             act_col, badge, st_col = "➜ PREFIX", "⚠ CHANGED", ANSI_YELLOW
-            detail = f"{kind}, cost {p.get('old_metric', '?')} -> {p.get('new_metric', '?')}"
+            detail = (
+                f"{kind}, cost {p.get('old_metric', '?')} -> {p.get('new_metric', '?')}"
+            )
         rows.append([act_col, p.get("prefix", "?"), detail, badge])
         colors.append([st_col, None, None, st_col])
 

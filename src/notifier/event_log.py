@@ -44,7 +44,9 @@ class EventLogExporter:
             self.config.path.parent.mkdir(parents=True, exist_ok=True)
             with self.config.path.open("a", encoding="utf-8") as fh:
                 for ev in events:
-                    fh.write(json.dumps(ev.to_dict(), ensure_ascii=False, default=str) + "\n")
+                    fh.write(
+                        json.dumps(ev.to_dict(), ensure_ascii=False, default=str) + "\n"
+                    )
             return len(events)
         except OSError as exc:
             logger.warning("Could not write events to %s: %s", self.config.path, exc)

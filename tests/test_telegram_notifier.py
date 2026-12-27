@@ -195,9 +195,12 @@ def test_telegram_notifier_rate_limit_429_retry(base_config: TelegramConfig) -> 
     )
     success_resp = io.BytesIO(b'{"ok": true, "result": {}}')
 
-    with patch(
-        "urllib.request.OpenerDirector.open", side_effect=[err_429, success_resp]
-    ), patch("time.sleep") as mock_sleep:
+    with (
+        patch(
+            "urllib.request.OpenerDirector.open", side_effect=[err_429, success_resp]
+        ),
+        patch("time.sleep") as mock_sleep,
+    ):
         ok = notifier.send_alert("Retry Test", "429 test", level="critical")
         assert ok is True
         mock_sleep.assert_called_once_with(1)

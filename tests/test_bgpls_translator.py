@@ -38,15 +38,27 @@ def test_node_nlri_maps_abr_asbr_and_overload_max_metric() -> None:
     assert r.abr is True
 
 
-def test_link_nlri_and_pseudonode_translate_to_p2p_and_transit_network_lsas_with_te_and_srlg() -> None:
+def test_link_nlri_and_pseudonode_translate_to_p2p_and_transit_network_lsas_with_te_and_srlg() -> (
+    None
+):
     state = BgpLsState()
     # Two routers and one broadcast DR pseudonode (10.0.0.2, 192.168.1.2)
     state.apply_reach(
-        {"nlri_type": NLRI_NODE, "protocol_id": PROTOCOL_OSPFV2, "area": "0.0.0.0", "router_id": "10.0.0.1"},
+        {
+            "nlri_type": NLRI_NODE,
+            "protocol_id": PROTOCOL_OSPFV2,
+            "area": "0.0.0.0",
+            "router_id": "10.0.0.1",
+        },
         {},
     )
     state.apply_reach(
-        {"nlri_type": NLRI_NODE, "protocol_id": PROTOCOL_OSPFV2, "area": "0.0.0.0", "router_id": "10.0.0.2"},
+        {
+            "nlri_type": NLRI_NODE,
+            "protocol_id": PROTOCOL_OSPFV2,
+            "area": "0.0.0.0",
+            "router_id": "10.0.0.2",
+        },
         {},
     )
     state.apply_reach(
@@ -125,7 +137,9 @@ def test_link_nlri_and_pseudonode_translate_to_p2p_and_transit_network_lsas_with
     assert te.srlgs == [100, 200]
 
 
-def test_prefix_nlri_translates_stub_and_external_lsas_and_withdrawals_remove_them() -> None:
+def test_prefix_nlri_translates_stub_and_external_lsas_and_withdrawals_remove_them() -> (
+    None
+):
     state = BgpLsState()
     stub_nlri = {
         "nlri_type": NLRI_PREFIX_IPV4,
@@ -149,7 +163,10 @@ def test_prefix_nlri_translates_stub_and_external_lsas_and_withdrawals_remove_th
     )
     lsdb1 = state.to_lsdb()
     r1 = lsdb1.router_lsas[0]
-    assert any(lk.kind == KIND_STUB and lk.link_id == "10.99.0.0" and lk.metric == 10 for lk in r1.links)
+    assert any(
+        lk.kind == KIND_STUB and lk.link_id == "10.99.0.0" and lk.metric == 10
+        for lk in r1.links
+    )
     assert len(lsdb1.external_lsas) == 1
     assert lsdb1.external_lsas[0].metric_type == "E2"
     assert lsdb1.external_lsas[0].metric == 50
@@ -162,11 +179,21 @@ def test_prefix_nlri_translates_stub_and_external_lsas_and_withdrawals_remove_th
 def test_non_ospf_protocol_ids_are_ignored_cleanly() -> None:
     state = BgpLsState()
     state.apply_reach(
-        {"nlri_type": NLRI_NODE, "protocol_id": PROTOCOL_ISIS_L1, "area": "0.0.0.0", "router_id": "10.0.0.1"},
+        {
+            "nlri_type": NLRI_NODE,
+            "protocol_id": PROTOCOL_ISIS_L1,
+            "area": "0.0.0.0",
+            "router_id": "10.0.0.1",
+        },
         {},
     )
     state.apply_reach(
-        {"nlri_type": NLRI_NODE, "protocol_id": PROTOCOL_DIRECT, "area": "0.0.0.0", "router_id": "10.0.0.2"},
+        {
+            "nlri_type": NLRI_NODE,
+            "protocol_id": PROTOCOL_DIRECT,
+            "area": "0.0.0.0",
+            "router_id": "10.0.0.2",
+        },
         {},
     )
     lsdb = state.to_lsdb()

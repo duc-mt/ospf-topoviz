@@ -32,7 +32,9 @@ class LokiConfig:
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> LokiConfig:
         data = data or {}
-        url = str(data.get("url") or os.environ.get("OSPF_MONITOR_LOKI_URL") or "").strip()
+        url = str(
+            data.get("url") or os.environ.get("OSPF_MONITOR_LOKI_URL") or ""
+        ).strip()
         return cls(
             enabled=bool(data.get("enabled", False)),
             url=url,
