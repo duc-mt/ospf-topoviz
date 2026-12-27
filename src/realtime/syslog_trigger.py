@@ -42,7 +42,10 @@ class OspfSyslogMatcher:
 
     _PATTERNS = (
         re.compile(r"%OSPF(?:v3)?-\d+-(?:ADJCHG|ERRRCV|NBR|IF)", re.IGNORECASE),
-        re.compile(r"\bospfd\[[^\]]+\]:.*(?:nsm_change_state|Neighbor|Interface|LSA)", re.IGNORECASE),
+        re.compile(
+            r"\bospfd\[[^\]]+\]:.*(?:nsm_change_state|Neighbor|Interface|LSA)",
+            re.IGNORECASE,
+        ),
         re.compile(r"\bRPD_OSPF_(?:NBRUP|NBRDOWN|IFSTATE|LSA)", re.IGNORECASE),
         re.compile(r"\bOSPF/\d+/(?:NBR_CHG|IF_CHG|LSA)", re.IGNORECASE),
     )
@@ -89,9 +92,15 @@ class SyslogTriggerServer:
         sock.settimeout(0.5)
         self._sock = sock
         self._stop_ev.clear()
-        self._thread = threading.Thread(target=self._serve, name="syslog-trigger", daemon=True)
+        self._thread = threading.Thread(
+            target=self._serve, name="syslog-trigger", daemon=True
+        )
         self._thread.start()
-        logger.info("Listening for OSPF syslog triggers on %s:%s/udp", self.config.bind, self.server_port)
+        logger.info(
+            "Listening for OSPF syslog triggers on %s:%s/udp",
+            self.config.bind,
+            self.server_port,
+        )
 
     def stop(self) -> None:
         """Stop UDP listener and cancel any pending debounce timer."""
@@ -125,7 +134,10 @@ class SyslogTriggerServer:
             return False
         with self._lock:
             now = time.monotonic()
-            if self._last_trigger and (now - self._last_trigger) < self.config.cooldown_seconds:
+            if (
+                self._last_trigger
+                and (now - self._last_trigger) < self.config.cooldown_seconds
+            ):
                 return False
             if self._timer is not None:
                 return True  # already debouncing a burst
@@ -139,7 +151,10 @@ class SyslogTriggerServer:
         with self._lock:
             self._timer = None
             now = time.monotonic()
-            if self._last_trigger and (now - self._last_trigger) < self.config.cooldown_seconds:
+            if (
+                self._last_trigger
+                and (now - self._last_trigger) < self.config.cooldown_seconds
+            ):
                 return
             self._last_trigger = now
         try:

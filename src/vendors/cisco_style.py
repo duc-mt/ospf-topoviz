@@ -572,7 +572,9 @@ def parse_cisco_style_opaque_te(
                 cur["unreserved"][int(m.group(1))] = bw
         elif m := _TE_ADMIN_GROUP.match(line):
             val = m.group(1)
-            cur["admin_groups"] = int(val, 16) if val.lower().startswith("0x") else int(val)
+            cur["admin_groups"] = (
+                int(val, 16) if val.lower().startswith("0x") else int(val)
+            )
         elif m := _TE_SRLG.match(line):
             for tok in re.findall(r"\b\d+\b", m.group(1)):
                 cur["srlgs"].add(int(tok))

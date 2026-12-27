@@ -66,7 +66,10 @@ def test_ingest_requires_bearer_token_when_configured_returns_401(
         "POST",
         "/api/ingest/lsdb",
         body=body,
-        headers={"Authorization": "Bearer secret-token-123"},
+        headers={
+            "Authorization": "Bearer secret-token-123",
+            "Content-Type": "application/json",
+        },
     )
     assert ok_resp.status in (200, 202)
 
@@ -80,6 +83,7 @@ def test_ingest_valid_lsdb_updates_baseline_events_and_broadcasts_sse(tmp_path) 
             "POST",
             "/api/ingest/lsdb",
             body=json.dumps(_sample_ingest_payload(metric=10)).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
         )
         assert r1.status in (200, 202)
         assert app.current_graph() is not None
@@ -89,6 +93,7 @@ def test_ingest_valid_lsdb_updates_baseline_events_and_broadcasts_sse(tmp_path) 
             "POST",
             "/api/ingest/lsdb",
             body=json.dumps(_sample_ingest_payload(metric=75)).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
         )
         assert r2.status in (200, 202)
         events, total = app.history.query_events(event_type="link_cost_changed")
@@ -120,3 +125,160 @@ def test_ingest_burst_is_debounced_into_single_pipeline_run(tmp_path) -> None:
     g = app.current_graph()
     assert g is not None
     assert g.edges["10.0.0.1", "10.0.0.2"]["metric"] == 19
+
+
+def test_ingest_rejects_csrf_simple_content_types(tmp_path) -> None:
+    app = WebApp(tmp_path / "data", tmp_path / "topology.html")
+    body = json.dumps(_sample_ingest_payload()).encode("utf-8")
+
+    for hdrs in (
+        {"Content-Type": "text/plain"},
+        {"Content-Type": "application/x-www-form-urlencoded"},
+        {"Content-Type": "multipart/form-data; boundary=x"},
+        {},
+    ):
+        resp = app.handle("POST", "/api/ingest/lsdb", body=body, headers=hdrs)
+        assert resp.status == 415, f"expected 415 for headers={hdrs}, got {resp.status}"
+    assert app.current_graph() is None
+
+
+def test_ingest_rejects_cross_origin_and_cross_site_headers(tmp_path) -> None:
+    app = WebApp(tmp_path / "data", tmp_path / "topology.html")
+    body = json.dumps(_sample_ingest_payload()).encode("utf-8")
+
+    for hdrs in (
+        {
+            "Content-Type": "application/json",
+            "Host": "127.0.0.1:8080",
+            "Origin": "https://evil.example",
+        },
+        {
+            "Content-Type": "application/json",
+            "Host": "127.0.0.1:8080",
+            "Origin": "null",
+        },
+        {
+            "Content-Type": "application/json",
+            "Origin": "http://127.0.0.1:8080",
+        },
+        {
+            "Content-Type": "application/json",
+            "Host": "127.0.0.1:8080",
+            "Sec-Fetch-Site": "cross-site",
+        },
+        {
+            "Content-Type": "application/json",
+            "Host": "127.0.0.1:8080",
+            "Sec-Fetch-Site": "same-site",
+        },
+    ):
+        resp = app.handle("POST", "/api/ingest/lsdb", body=body, headers=hdrs)
+        assert resp.status == 403, f"expected 403 for headers={hdrs}, got {resp.status}"
+    assert app.current_graph() is None
+
+    same_origin = app.handle(
+        "POST",
+        "/api/ingest/lsdb",
+        body=body,
+        headers={
+            "Content-Type": "application/json",
+            "Host": "127.0.0.1:8080",
+            "Origin": "http://127.0.0.1:8080",
+            "Sec-Fetch-Site": "same-origin",
+        },
+    )
+    assert same_origin.status == 200
+    assert app.current_graph() is not None
+
+
+def test_ingest_fails_closed_on_empty_client_host_without_token(tmp_path) -> None:
+    app = WebApp(tmp_path / "data", tmp_path / "topology.html")
+    body = json.dumps(_sample_ingest_payload()).encode("utf-8")
+
+    resp = app.handle(
+        "POST",
+        "/api/ingest/lsdb",
+        body=body,
+        headers={"Content-Type": "application/json"},
+        client_host="",
+    )
+    assert resp.status == 401
+    assert app.current_graph() is None
+
+
+def test_passive_exporter_legitimate_http_push_succeeds_on_loopback_and_with_token(
+    tmp_path, monkeypatch
+) -> None:
+    import threading
+
+    from passive.exporter import PassiveExporter
+    from src.web.server import create_server
+
+    sample_router = {
+        "routerId": "10.0.0.99",
+        "areas": {
+            "0.0.0.0": {
+                "routerLinkStates": [
+                    {
+                        "lsaType": "router-LSA",
+                        "linkStateId": "10.0.0.1",
+                        "advertisingRouter": "10.0.0.1",
+                        "lsaAge": 120,
+                        "links": [
+                            {
+                                "linkType": "point-to-point",
+                                "neighborRouterId": "10.0.0.2",
+                                "routerInterfaceAddress": "10.12.0.1",
+                                "metric": 10,
+                            }
+                        ],
+                    },
+                    {
+                        "lsaType": "router-LSA",
+                        "linkStateId": "10.0.0.2",
+                        "advertisingRouter": "10.0.0.2",
+                        "lsaAge": 120,
+                        "links": [
+                            {
+                                "linkType": "point-to-point",
+                                "neighborRouterId": "10.0.0.1",
+                                "routerInterfaceAddress": "10.12.0.2",
+                                "metric": 10,
+                            }
+                        ],
+                    },
+                ]
+            }
+        },
+    }
+    sample_network = {"areas": {}}
+
+    server = create_server(
+        "127.0.0.1",
+        0,
+        data_dir=tmp_path / "data",
+        output_html=tmp_path / "topology.html",
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_port}/api/ingest/lsdb"
+
+        monkeypatch.delenv("OSPF_MONITOR_INGEST_TOKEN", raising=False)
+        exp_loopback = PassiveExporter(ingest_url=url, token="")
+        assert exp_loopback.push_if_changed(sample_router, sample_network) is True
+        assert server.app.current_graph() is not None  # type: ignore[attr-defined]
+
+        monkeypatch.setenv("OSPF_MONITOR_INGEST_TOKEN", "tok-xyz")
+        sample_router["areas"]["0.0.0.0"]["routerLinkStates"][0]["links"][0][
+            "metric"
+        ] = 25
+        exp_token = PassiveExporter(ingest_url=url, token="tok-xyz")
+        assert exp_token.push_if_changed(sample_router, sample_network) is True
+        g = server.app.current_graph()  # type: ignore[attr-defined]
+        assert g is not None
+        assert g.edges["10.0.0.1", "10.0.0.2"]["metric"] == 25
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)

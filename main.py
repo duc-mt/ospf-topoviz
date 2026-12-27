@@ -9,7 +9,7 @@ Version:       1.0.0
 License:       MIT
 ==============================================================================
 Usage:         python3 main.py [options]
-Notes:         Requires Python 3.8+
+Notes:         Requires Python 3.11+
 ==============================================================================
 """
 
@@ -588,11 +588,14 @@ def run(args: argparse.Namespace, notifier: TelegramNotifier | None = None) -> i
         if target.exists():
             print("[.] settings.yaml already exists, skipping")
             return EXIT_OK
-        sample_path = (
-            (Path(sys._MEIPASS) / "config" / "settings.yaml")
+        config_root = (
+            Path(sys._MEIPASS) / "config"
             if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS")
-            else BASE_DIR / "config" / "settings.yaml"
+            else BASE_DIR / "config"
         )
+        sample_path = config_root / "settings.yaml.example"
+        if not sample_path.exists():
+            sample_path = config_root / "settings.yaml"
         if sample_path.exists():
             target.write_text(sample_path.read_text(encoding="utf-8"), encoding="utf-8")
             print("[+] Created sample settings.yaml")
@@ -613,7 +616,9 @@ def run(args: argparse.Namespace, notifier: TelegramNotifier | None = None) -> i
         except (ConfigError, OSError):
             raw_settings = {}
         rt = raw_settings.get("realtime") if isinstance(raw_settings, dict) else {}
-        b_cfg = BgplsConfig.from_settings(rt.get("bgpls") if isinstance(rt, dict) else None)
+        b_cfg = BgplsConfig.from_settings(
+            rt.get("bgpls") if isinstance(rt, dict) else None
+        )
         print(
             render_bgpls_router_configs(
                 local_as=b_cfg.local_as,
@@ -902,7 +907,9 @@ def serve(args: argparse.Namespace, notifier: TelegramNotifier | None = None) ->
         poll_fn=poll_once,
         poll_interval=options.poll_interval,
     )
-    realtime_cfg = settings.get("realtime") if isinstance(settings.get("realtime"), dict) else {}
+    realtime_cfg = (
+        settings.get("realtime") if isinstance(settings.get("realtime"), dict) else {}
+    )
     syslog_srv = None
     if isinstance(realtime_cfg.get("syslog_trigger"), dict):
         from src.realtime.syslog_trigger import SyslogTriggerConfig, SyslogTriggerServer
@@ -912,8 +919,12 @@ def serve(args: argparse.Namespace, notifier: TelegramNotifier | None = None) ->
             syslog_srv = SyslogTriggerServer(st_cfg, server.app.coordinator.trigger)
             syslog_srv.start()
     bgpls_collector = None
-    bgpls_raw = realtime_cfg.get("bgpls") if isinstance(realtime_cfg.get("bgpls"), dict) else {}
-    if getattr(args, "bgpls", False) or (isinstance(bgpls_raw, dict) and bgpls_raw.get("enabled")):
+    bgpls_raw = (
+        realtime_cfg.get("bgpls") if isinstance(realtime_cfg.get("bgpls"), dict) else {}
+    )
+    if getattr(args, "bgpls", False) or (
+        isinstance(bgpls_raw, dict) and bgpls_raw.get("enabled")
+    ):
         from src.realtime.bgpls_collector import BgpLsCollector
         from src.realtime.bgpls_translator import BgplsConfig
 

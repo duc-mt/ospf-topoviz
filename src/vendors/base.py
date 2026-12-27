@@ -98,9 +98,7 @@ def is_max_metric_lsa(lsa: RouterLsa) -> bool:
     if lsa.max_metric:
         return True
     non_stub = [link for link in lsa.links if link.kind != KIND_STUB]
-    return bool(non_stub) and all(
-        link.metric == MAX_METRIC_VALUE for link in non_stub
-    )
+    return bool(non_stub) and all(link.metric == MAX_METRIC_VALUE for link in non_stub)
 
 
 @dataclass
@@ -259,7 +257,9 @@ class OSPFRoute:
 
     @property
     def prefix_length(self) -> int:
-        return ipaddress.IPv4Network(f"{self.prefix}/{self.mask}", strict=False).prefixlen
+        return ipaddress.IPv4Network(
+            f"{self.prefix}/{self.mask}", strict=False
+        ).prefixlen
 
     @property
     def cidr(self) -> str:

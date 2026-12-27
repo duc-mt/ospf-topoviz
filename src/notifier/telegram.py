@@ -14,7 +14,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -69,9 +69,7 @@ class TelegramConfig:
         chat_id_val = _env_or_val("TELEGRAM_CHAT_ID", data.get("chat_id"), "")
         chat_id = str(chat_id_val).strip() if chat_id_val != "" else ""
 
-        thread_id_val = _env_or_val(
-            "TELEGRAM_MESSAGE_THREAD_ID", data.get("thread_id")
-        )
+        thread_id_val = _env_or_val("TELEGRAM_MESSAGE_THREAD_ID", data.get("thread_id"))
         thread_id: int | None = None
         if thread_id_val is not None and str(thread_id_val).strip() != "":
             try:
@@ -166,7 +164,7 @@ class TelegramNotifier(BaseNotifier):
         metadata: dict[str, Any] | None = None,
     ) -> str:
         icon = SEVERITY_ICONS.get(level.lower(), "ℹ️ [EVENT]")
-        now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        now_str = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
 
         target = "N/A"
         footer = None
@@ -386,7 +384,9 @@ class TelegramNotifier(BaseNotifier):
                 mime = mime or "application/octet-stream"
                 file_bytes = valid_attachment.read_bytes()
 
-                is_image = mime.startswith("image/") and valid_attachment.suffix.lower() in (
+                is_image = mime.startswith(
+                    "image/"
+                ) and valid_attachment.suffix.lower() in (
                     ".png",
                     ".jpg",
                     ".jpeg",

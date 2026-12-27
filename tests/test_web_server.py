@@ -731,8 +731,23 @@ def test_api_events_filtering_and_pagination(tmp_path):
     g.add_node("10.0.0.2", type="router", areas=["0.0.0.0"])
     diff = TopologyDiff(
         baseline_available=True,
-        added_edges=[{"source": "10.0.0.1", "target": "10.0.0.2", "metric": 10, "area": "0.0.0.0"}],
-        changed_metrics=[{"source": "10.0.0.1", "target": "10.0.0.2", "old_metric": 10, "new_metric": 50, "area": "0.0.0.0"}],
+        added_edges=[
+            {
+                "source": "10.0.0.1",
+                "target": "10.0.0.2",
+                "metric": 10,
+                "area": "0.0.0.0",
+            }
+        ],
+        changed_metrics=[
+            {
+                "source": "10.0.0.1",
+                "target": "10.0.0.2",
+                "old_metric": 10,
+                "new_metric": 50,
+                "area": "0.0.0.0",
+            }
+        ],
     )
     app.history.record(g, diff, run_id="run-100", timestamp="2026-11-21T10:15:00+00:00")
 
@@ -778,8 +793,12 @@ def test_api_events_stream_delivers_sse_on_publish(tmp_path):
 
     from src.web.server import create_server
 
-    server = create_server("127.0.0.1", 0, data_dir=tmp_path / "data", output_html=tmp_path / "page.html")
-    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+    server = create_server(
+        "127.0.0.1", 0, data_dir=tmp_path / "data", output_html=tmp_path / "page.html"
+    )
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True
+    )
     thread.start()
     try:
         url = f"http://127.0.0.1:{server.server_port}/api/events/stream?max_events=1"

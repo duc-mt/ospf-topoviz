@@ -102,7 +102,9 @@ def test_zabbix_trapper_encodes_zbxd_header_and_parses_response() -> None:
         port = srv.server_address[1]
         t = threading.Thread(target=srv.handle_request, daemon=True)
         t.start()
-        cfg = ZabbixConfig(enabled=True, server="127.0.0.1", port=port, host="ospf-core")
+        cfg = ZabbixConfig(
+            enabled=True, server="127.0.0.1", port=port, host="ospf-core"
+        )
         assert ZabbixExporter(cfg).export_events(_sample_events()) is True
         t.join(timeout=2)
 
@@ -117,7 +119,9 @@ def test_event_log_exporter_appends_jsonl_without_crashing(tmp_path) -> None:
     exp = EventLogExporter(EventLogConfig(enabled=True, path=log_path))
     written = exp.export_events(_sample_events())
     assert written == 2
-    lines = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    lines = [
+        json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()
+    ]
     assert len(lines) == 2
     assert lines[0]["event_type"] == "link_down"
     assert lines[1]["event_type"] == "network_up"

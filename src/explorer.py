@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import html
 import json
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,12 @@ from src.visualizer import NETWORK_ID_PREFIX, TopologyVisualizer, VisualOptions
 
 TEMPLATE = Path(__file__).with_name("web") / "explorer.html"
 WEAK_LINK = 0.2  # layout weight of a one-way / removed link: drawn, but it does not pull nodes around
+
+
+def _template_path() -> Path:
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        return Path(sys._MEIPASS) / "src" / "web" / "explorer.html"
+    return TEMPLATE
 
 
 def _kind(attrs: dict[str, Any]) -> str:
@@ -463,7 +470,7 @@ def render_html(scene: dict[str, Any]) -> str:
         .replace("\u2029", "\\u2029")
     )
     title = html.escape(f"OSPF Topology Explorer - {scene['meta']['routers']} routers")
-    page = TEMPLATE.read_text(encoding="utf-8")
+    page = _template_path().read_text(encoding="utf-8")
     theme = (
         scene["meta"].get("theme")
         if scene["meta"].get("theme") in ("auto", "light", "dark")

@@ -26,6 +26,9 @@ python main.py --replay samples/vyos
 - **Credential-safe** — passwords never have to touch disk; `OSPF_MONITOR_*` env vars override the config file
 - **Telegram Alerting & Production Scheduling** — automated dispatch of topology changes, cross-check anomaly findings, and crash alerts, with non-blocking concurrency locking. See [docs/TELEGRAM_ALERTING.md](docs/TELEGRAM_ALERTING.md).
 
+> [!WARNING]
+> **Experimental — Do Not Use on Production Networks:** **Passive OSPF mode** (`docker-compose.passive.yml`, `passive/`, `--doctor-passive`) and the **BGP-LS collector** (`--bgpls`, `realtime.bgpls`) are currently experimental and have known safety, isolation, and protocol-handling issues (including eBPF filter bypasses, missing passive stub-router/DR-priority protections, unauthenticated BGP-LS ingestion, and unlocked concurrent state writes). Do **not** deploy them against production networks until Phase 3 fixes are completed.
+
 ---
 
 ## Standalone Executable (Zero-Dependency & Air-Gapped)
@@ -54,7 +57,7 @@ For offline environments on Linux (or Windows WSL2) without needing Python or pi
 
 | Dependency | Version |
 |---|---|
-| Python | ≥ 3.10 |
+| Python | ≥ 3.11 |
 | Graphviz (`dot`) | system package — see below |
 | netmiko | ≥ 4.3, < 5 |
 | pyATS / Genie | ≥ 24.1 |

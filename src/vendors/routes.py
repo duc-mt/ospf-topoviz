@@ -156,9 +156,12 @@ def _parse_code_style(raw: str, frr: bool) -> list[OSPFRoute]:
                 route.next_hops.append(hop)
             routes.append(route)
             current = route
-        elif current is not None and (m := _CONTINUATION.match(line)):
-            if hop := _next_hop(m.group("rest")):
-                current.next_hops.append(hop)
+        elif (
+            current is not None
+            and (m := _CONTINUATION.match(line))
+            and (hop := _next_hop(m.group("rest")))
+        ):
+            current.next_hops.append(hop)
     return routes
 
 

@@ -282,30 +282,50 @@ def parse_junos_opaque_te_text(raw: str) -> list[TeLinkLsa]:
             continue
         if cur is None:
             continue
-        if m := re.search(r"Link ID\s*\(\d+\)[^:]*:\s*(\d+\.\d+\.\d+\.\d+)", line, re.IGNORECASE):
+        if m := re.search(
+            r"Link ID\s*\(\d+\)[^:]*:\s*(\d+\.\d+\.\d+\.\d+)", line, re.IGNORECASE
+        ):
             cur["link_id"] = m.group(1)
-        elif m := re.search(r"Local interface IP address[^:]*:\s*(\d+\.\d+\.\d+\.\d+)", line, re.IGNORECASE):
+        elif m := re.search(
+            r"Local interface IP address[^:]*:\s*(\d+\.\d+\.\d+\.\d+)",
+            line,
+            re.IGNORECASE,
+        ):
             cur["local_ip"] = m.group(1)
-        elif m := re.search(r"Remote interface IP address[^:]*:\s*(\d+\.\d+\.\d+\.\d+)", line, re.IGNORECASE):
+        elif m := re.search(
+            r"Remote interface IP address[^:]*:\s*(\d+\.\d+\.\d+\.\d+)",
+            line,
+            re.IGNORECASE,
+        ):
             cur["remote_ip"] = m.group(1)
-        elif m := re.search(r"Traffic engineering metric[^:]*:\s*(\d+)", line, re.IGNORECASE):
+        elif m := re.search(
+            r"Traffic engineering metric[^:]*:\s*(\d+)", line, re.IGNORECASE
+        ):
             cur["te_metric"] = int(m.group(1))
         elif m := re.search(r"Maximum bandwidth[^:]*:\s*(.+)", line, re.IGNORECASE):
             bw = parse_te_bandwidth_bps(m.group(1))
             if bw is not None:
                 cur["max_bw_bps"] = bw
-        elif m := re.search(r"Maximum reservable bandwidth[^:]*:\s*(.+)", line, re.IGNORECASE):
+        elif m := re.search(
+            r"Maximum reservable bandwidth[^:]*:\s*(.+)", line, re.IGNORECASE
+        ):
             bw = parse_te_bandwidth_bps(m.group(1))
             if bw is not None:
                 cur["max_res_bw_bps"] = bw
-        elif m := re.search(r"Administrative group[^:]*:\s*(0x[0-9a-fA-F]+|\d+)", line, re.IGNORECASE):
+        elif m := re.search(
+            r"Administrative group[^:]*:\s*(0x[0-9a-fA-F]+|\d+)", line, re.IGNORECASE
+        ):
             v = m.group(1)
             cur["admin_groups"] = int(v, 16) if v.lower().startswith("0x") else int(v)
-        elif m := re.search(r"Shared risk link group[^:]*:\s*(.+)", line, re.IGNORECASE):
+        elif m := re.search(
+            r"Shared risk link group[^:]*:\s*(.+)", line, re.IGNORECASE
+        ):
             for tok in re.findall(r"\b\d+\b", m.group(1)):
                 cur["srlgs"].add(int(tok))
         elif "Priority" in line:
-            for pm in re.finditer(r"Priority\s*([0-7])\s*:\s*([^,]+)", line, re.IGNORECASE):
+            for pm in re.finditer(
+                r"Priority\s*([0-7])\s*:\s*([^,]+)", line, re.IGNORECASE
+            ):
                 bw = parse_te_bandwidth_bps(pm.group(2))
                 if bw is not None:
                     cur["unreserved"][int(pm.group(1))] = bw

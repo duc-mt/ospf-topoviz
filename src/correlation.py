@@ -93,7 +93,9 @@ AREA_UNPOLLED = "AREA_UNPOLLED"  # an OSPF area exists that no seed router cover
 ASBR_UNKNOWN = "ASBR_UNKNOWN"  # external LSAs come from a router that has no router LSA in the topology
 ASBR_UNREACHABLE = "ASBR_UNREACHABLE"  # a polled router has no path to an ASBR whose external routes it should use
 ROUTER_MAX_METRIC = "ROUTER_MAX_METRIC"  # RFC 6987 max-metric stub-router advertisement (Transit traffic avoided)
-SRLG_SHARED_RISK = "SRLG_SHARED_RISK"  # ECMP paths share a single SRLG ID (correlated fiber-cut risk)
+SRLG_SHARED_RISK = (
+    "SRLG_SHARED_RISK"  # ECMP paths share a single SRLG ID (correlated fiber-cut risk)
+)
 
 NEIGHBOR_KINDS = (
     ADJ_NOT_FULL,
@@ -1064,9 +1066,9 @@ def audit_area_coverage(
                 f"({', '.join(seen) or 'none'}), so it may be the way into area {area}."
             )
             miss.candidates.append(abr)
-        miss.candidates = [
-            c for c in dict.fromkeys(miss.candidates) if c
-        ][:MAX_CANDIDATES]
+        miss.candidates = [c for c in dict.fromkeys(miss.candidates) if c][
+            :MAX_CANDIDATES
+        ]
         missing.append(miss)
     if hidden and not named:
         raw_candidates = [abr for abr, _seen in hidden]
@@ -1207,7 +1209,9 @@ def srlg_findings(graph: nx.DiGraph) -> list[Finding]:
             vals.update((rev.get("te") or {}).get("srlgs") or ())
         return vals
 
-    def ecmp_paths(preds: dict[str, set[str]], src: str, dst: str, limit: int = 16) -> list[list[str]]:
+    def ecmp_paths(
+        preds: dict[str, set[str]], src: str, dst: str, limit: int = 16
+    ) -> list[list[str]]:
         out: list[list[str]] = []
 
         def walk(cur: str, tail: list[str]) -> None:
@@ -1366,7 +1370,11 @@ def _trace_external(
         asbr, kind = origin["node"], origin["metric_type"]
         cost_to = tree.dist.get(asbr)
         type1 = kind in (ROUTE_E1, ROUTE_N1)
-        total = None if cost_to is None else (cost_to + origin["metric"] if type1 else origin["metric"])
+        total = (
+            None
+            if cost_to is None
+            else (cost_to + origin["metric"] if type1 else origin["metric"])
+        )
         entry = {
             "asbr": asbr,
             "metric": origin["metric"],
@@ -1404,11 +1412,17 @@ def _trace_external(
     result.spf_cost = chosen[0]["total_cost"]
     result.notes.append(
         "external route: the path drawn leads to the ASBR; "
-        + ("type 1 adds the cost to the ASBR to the metric" if best_rank[0] == 0 else "type 2 ignores the cost to the ASBR except to break ties")
+        + (
+            "type 1 adds the cost to the ASBR to the metric"
+            if best_rank[0] == 0
+            else "type 2 ignores the cost to the ASBR except to break ties"
+        )
     )
     if result.rib is None:
         collected = detail is not None and detail.routes is not None
-        result.verdict = "in LSDB, not in RIB" if collected else "external route in LSDB"
+        result.verdict = (
+            "in LSDB, not in RIB" if collected else "external route in LSDB"
+        )
     elif result.rib["metric"] is not None and result.rib["metric"] != result.spf_cost:
         result.verdict = "RIB cost differs from SPF"
     else:

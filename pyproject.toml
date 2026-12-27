@@ -5,7 +5,7 @@ description = "Multi-vendor OSPF LSDB poller, change detector and topology visua
 readme = "README.md"
 license = { text = "MIT" }
 authors = [{ name = "Mai Tan Duc", email = "ducmai.network@gmail.com" }]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
     "netmiko>=4.3,<5",
     "pyats[library]>=24.1",
@@ -21,7 +21,7 @@ dev = ["pytest>=7", "ruff>=0.9.0"]
 Repository = "https://github.com/duc-mt/ospf-lsdb-monitor"
 
 [tool.ruff]
-target-version = "py310"
+target-version = "py311"
 extend-exclude = [".agents", ".gemini", ".venv", "tests/js/node_modules"]
 
 [tool.ruff.lint]

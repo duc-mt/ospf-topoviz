@@ -35,7 +35,9 @@ class WebhookConfig:
     def from_dict(cls, data: dict[str, Any] | None) -> WebhookConfig:
         """Build from a YAML mapping with optional env fallback."""
         data = data or {}
-        url = str(data.get("url") or os.environ.get("OSPF_MONITOR_WEBHOOK_URL") or "").strip()
+        url = str(
+            data.get("url") or os.environ.get("OSPF_MONITOR_WEBHOOK_URL") or ""
+        ).strip()
         fmt = str(data.get("format") or "generic").strip().lower()
         if fmt not in ("generic", "slack", "teams", "discord"):
             fmt = "generic"
@@ -136,7 +138,10 @@ class WebhookNotifier(BaseNotifier):
         body = json.dumps(
             self.format_payload(title, message, level, metadata), default=str
         ).encode("utf-8")
-        headers = {"Content-Type": "application/json; charset=utf-8", **self.config.headers}
+        headers = {
+            "Content-Type": "application/json; charset=utf-8",
+            **self.config.headers,
+        }
         req = urllib.request.Request(
             self.config.url, data=body, headers=headers, method="POST"
         )

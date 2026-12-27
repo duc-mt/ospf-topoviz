@@ -304,7 +304,9 @@ def test_the_flag_rejects_other_values(capsys):
         main.parse_args(["--theme", "solarized"])
 
 
-def test_theme_reaches_the_explorer_written_next_to_the_image(cli, tmp_path, monkeypatch):
+def test_theme_reaches_the_explorer_written_next_to_the_image(
+    cli, tmp_path, monkeypatch
+):
     html_target = tmp_path / "x.html"
     monkeypatch.setattr(main, "OUTPUT_HTML", html_target)
     cli(
@@ -314,10 +316,7 @@ def test_theme_reaches_the_explorer_written_next_to_the_image(cli, tmp_path, mon
         "dark",
     )
     assert [s[0] for s in cli.seen] == [".png", ".html"] and cli.seen[1][1] == "dark"
-    assert 'data-theme-default="dark"' in html_target.read_text(
-        encoding="utf-8"
-    )
-
+    assert 'data-theme-default="dark"' in html_target.read_text(encoding="utf-8")
 
 
 # ====================================================== explorer page: tokens

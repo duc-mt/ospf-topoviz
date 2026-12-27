@@ -24,9 +24,21 @@ def test_rfc6987_max_metric_ignores_stub_links() -> None:
         router_id="10.0.0.1",
         area="0.0.0.0",
         links=[
-            LinkRecord(kind=KIND_P2P, link_id="10.0.0.2", metric=MAX_METRIC_VALUE, link_data="10.1.0.1"),
-            LinkRecord(kind=KIND_TRANSIT, link_id="10.1.1.1", metric=65535, link_data="10.1.1.2"),
-            LinkRecord(kind=KIND_STUB, link_id="10.99.0.0", metric=1, link_data="255.255.255.0"),
+            LinkRecord(
+                kind=KIND_P2P,
+                link_id="10.0.0.2",
+                metric=MAX_METRIC_VALUE,
+                link_data="10.1.0.1",
+            ),
+            LinkRecord(
+                kind=KIND_TRANSIT,
+                link_id="10.1.1.1",
+                metric=65535,
+                link_data="10.1.1.2",
+            ),
+            LinkRecord(
+                kind=KIND_STUB, link_id="10.99.0.0", metric=1, link_data="255.255.255.0"
+            ),
         ],
     )
     assert is_max_metric_lsa(lsa) is True
@@ -37,7 +49,12 @@ def test_stub_only_router_is_not_max_metric() -> None:
         router_id="10.0.0.9",
         area="0.0.0.0",
         links=[
-            LinkRecord(kind=KIND_STUB, link_id="10.9.0.0", metric=65535, link_data="255.255.255.0"),
+            LinkRecord(
+                kind=KIND_STUB,
+                link_id="10.9.0.0",
+                metric=65535,
+                link_data="255.255.255.0",
+            ),
         ],
     )
     assert is_max_metric_lsa(lsa) is False
@@ -51,8 +68,18 @@ def test_partial_area_drain_on_abr() -> None:
                 area="0.0.0.0",
                 abr=True,
                 links=[
-                    LinkRecord(kind=KIND_P2P, link_id="10.0.0.2", metric=10, link_data="10.0.12.1"),
-                    LinkRecord(kind=KIND_STUB, link_id="10.0.12.0", metric=10, link_data="255.255.255.252"),
+                    LinkRecord(
+                        kind=KIND_P2P,
+                        link_id="10.0.0.2",
+                        metric=10,
+                        link_data="10.0.12.1",
+                    ),
+                    LinkRecord(
+                        kind=KIND_STUB,
+                        link_id="10.0.12.0",
+                        metric=10,
+                        link_data="255.255.255.252",
+                    ),
                 ],
             ),
             RouterLsa(
@@ -60,22 +87,42 @@ def test_partial_area_drain_on_abr() -> None:
                 area="0.0.0.1",
                 abr=True,
                 links=[
-                    LinkRecord(kind=KIND_P2P, link_id="10.0.0.3", metric=65535, link_data="10.1.13.1"),
-                    LinkRecord(kind=KIND_STUB, link_id="10.1.13.0", metric=1, link_data="255.255.255.252"),
+                    LinkRecord(
+                        kind=KIND_P2P,
+                        link_id="10.0.0.3",
+                        metric=65535,
+                        link_data="10.1.13.1",
+                    ),
+                    LinkRecord(
+                        kind=KIND_STUB,
+                        link_id="10.1.13.0",
+                        metric=1,
+                        link_data="255.255.255.252",
+                    ),
                 ],
             ),
             RouterLsa(
                 router_id="10.0.0.2",
                 area="0.0.0.0",
                 links=[
-                    LinkRecord(kind=KIND_P2P, link_id="10.0.0.1", metric=10, link_data="10.0.12.2"),
+                    LinkRecord(
+                        kind=KIND_P2P,
+                        link_id="10.0.0.1",
+                        metric=10,
+                        link_data="10.0.12.2",
+                    ),
                 ],
             ),
             RouterLsa(
                 router_id="10.0.0.3",
                 area="0.0.0.1",
                 links=[
-                    LinkRecord(kind=KIND_P2P, link_id="10.0.0.1", metric=10, link_data="10.1.13.3"),
+                    LinkRecord(
+                        kind=KIND_P2P,
+                        link_id="10.0.0.1",
+                        metric=10,
+                        link_data="10.1.13.3",
+                    ),
                 ],
             ),
         ]
@@ -94,14 +141,24 @@ def test_correlation_emits_router_max_metric_info_finding(tmp_path) -> None:
                 router_id="10.0.0.1",
                 area="0.0.0.0",
                 links=[
-                    LinkRecord(kind=KIND_P2P, link_id="10.0.0.2", metric=65535, link_data="10.0.12.1"),
+                    LinkRecord(
+                        kind=KIND_P2P,
+                        link_id="10.0.0.2",
+                        metric=65535,
+                        link_data="10.0.12.1",
+                    ),
                 ],
             ),
             RouterLsa(
                 router_id="10.0.0.2",
                 area="0.0.0.0",
                 links=[
-                    LinkRecord(kind=KIND_P2P, link_id="10.0.0.1", metric=10, link_data="10.0.12.2"),
+                    LinkRecord(
+                        kind=KIND_P2P,
+                        link_id="10.0.0.1",
+                        metric=10,
+                        link_data="10.0.12.2",
+                    ),
                 ],
             ),
         ]

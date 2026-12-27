@@ -1,0 +1,202 @@
+"""Tests for packaging, .env.example, PyInstaller bundling, Python version, and CI config."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from src.config import ENV_OVERRIDES, device_entries
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _parse_env_file(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+            value = value[1:-1]
+        values[key] = value
+    return values
+
+
+def test_env_example_ssh_credentials_override_device_entries(monkeypatch) -> None:
+    env_vars = _parse_env_file(ROOT / ".env.example")
+
+    for var in (
+        *ENV_OVERRIDES.values(),
+        "OSPF_POLLER_USERNAME",
+        "OSPF_POLLER_PASSWORD",
+        "OSPF_POLLER_SECRET",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    for key, value in env_vars.items():
+        if key.endswith("_SECRET") and not value:
+            value = "enable-sec"
+        monkeypatch.setenv(key, value)
+
+    missing = [var for var in ENV_OVERRIDES.values() if var not in env_vars]
+    assert missing == [], f".env.example missing SSH env var(s): {missing}"
+
+    entries = device_entries(
+        {"seeds": {"devices": [{"host": "10.0.0.1", "device_type": "cisco_ios"}]}}
+    )
+    assert len(entries) == 1
+    assert entries[0]["username"] == "noc_operator"
+    assert entries[0]["password"] == "CHANGE_ME_PASSWORD"
+    assert entries[0]["secret"] == "enable-sec"
+
+
+def test_init_works_from_clean_checkout_without_settings_yaml(
+    tmp_path, monkeypatch
+) -> None:
+    import shutil
+
+    import yaml
+
+    import main
+
+    tmp_base = tmp_path / "repo"
+    (tmp_base / "config").mkdir(parents=True)
+    shutil.copy2(
+        ROOT / "config" / "settings.yaml.example",
+        tmp_base / "config" / "settings.yaml.example",
+    )
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    monkeypatch.setattr(main, "BASE_DIR", tmp_base)
+    monkeypatch.chdir(workdir)
+
+    rc = main.run(main.parse_args(["--init"]))
+    assert rc == main.EXIT_OK
+    created = workdir / "settings.yaml"
+    assert created.is_file()
+    assert yaml.safe_load(created.read_text(encoding="utf-8")) == yaml.safe_load(
+        (ROOT / "config" / "settings.yaml.example").read_text(encoding="utf-8")
+    )
+
+
+def test_pyinstaller_ci_bundle_supports_init_and_explorer_html(
+    tmp_path, monkeypatch
+) -> None:
+    import re
+    import shutil
+    import sys
+
+    import yaml
+
+    import main
+    from src.explorer import render_html
+
+    ci_data = yaml.safe_load(
+        (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    )
+    steps = ci_data["jobs"]["build-linux"]["steps"]
+    pkg_step = next(s for s in steps if s.get("name") == "Package with PyInstaller")
+    pairs = re.findall(r'--add-data\s+"([^":]+):([^"]+)"', pkg_step["run"])
+    assert pairs, "expected --add-data flags in Package with PyInstaller step"
+
+    fake_meipass = tmp_path / "meipass"
+    fake_meipass.mkdir()
+    for src_rel, dst_rel in pairs:
+        src = ROOT / src_rel
+        dst = fake_meipass / dst_rel
+        if src.is_dir():
+            shutil.copytree(
+                src,
+                dst,
+                ignore=shutil.ignore_patterns("settings.yaml")
+                if src_rel == "config"
+                else None,
+            )
+        else:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+
+    workdir = tmp_path / "run_dir"
+    workdir.mkdir()
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(fake_meipass), raising=False)
+    monkeypatch.chdir(workdir)
+
+    rc = main.run(main.parse_args(["--init"]))
+    assert rc == main.EXIT_OK
+    assert (workdir / "settings.yaml").is_file()
+
+    scene = {"meta": {"routers": 1, "theme": "auto"}, "nodes": [], "links": []}
+    html_out = render_html(scene)
+    assert "<!DOCTYPE html>" in html_out
+
+
+def test_frozen_render_html_fails_when_meipass_missing_explorer_html(
+    tmp_path, monkeypatch
+) -> None:
+    import sys
+
+    import pytest
+
+    from src.explorer import render_html
+
+    empty_meipass = tmp_path / "empty_meipass"
+    empty_meipass.mkdir()
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(empty_meipass), raising=False)
+
+    scene = {"meta": {"routers": 1, "theme": "auto"}, "nodes": [], "links": []}
+    with pytest.raises(FileNotFoundError):
+        render_html(scene)
+
+
+def test_requires_python_matches_stdlib_features_used() -> None:
+    import ast
+    import re
+    import tomllib
+
+    uses_datetime_utc = False
+    py_files = [ROOT / "main.py", *(ROOT / "src").rglob("*.py")]
+    for py_file in py_files:
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.ImportFrom)
+                and node.module == "datetime"
+                and any(alias.name == "UTC" for alias in node.names)
+            ):
+                uses_datetime_utc = True
+                break
+        if uses_datetime_utc:
+            break
+
+    assert uses_datetime_utc, "expected repo to use datetime.UTC"
+
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    req_py = pyproject["project"]["requires-python"]
+    m = re.fullmatch(r">=(\d+)\.(\d+)", req_py)
+    assert m is not None, f"unexpected requires-python format: {req_py!r}"
+    assert (int(m.group(1)), int(m.group(2))) >= (3, 11)
+
+    target_ver = pyproject["tool"]["ruff"]["target-version"]
+    tm = re.fullmatch(r"py(\d)(\d+)", target_ver)
+    assert tm is not None, f"unexpected ruff target-version: {target_ver!r}"
+    assert (int(tm.group(1)), int(tm.group(2))) >= (3, 11)
+
+    first_req_line = (
+        (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()[0]
+    )
+    assert "3.10" not in first_req_line
+
+
+def test_ci_tests_python_311_and_312() -> None:
+    import yaml
+
+    ci_data = yaml.safe_load(
+        (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    )
+    test_job = ci_data["jobs"]["test"]
+    versions = test_job["strategy"]["matrix"]["python-version"]
+    assert "3.11" in versions
+    assert "3.12" in versions

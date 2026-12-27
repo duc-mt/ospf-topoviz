@@ -15,7 +15,9 @@ def _sample_graph() -> nx.DiGraph:
     g = nx.DiGraph()
     g.add_node("10.0.0.1", type="router", areas=["0.0.0.0"])
     g.add_node("10.0.0.2", type="router", areas=["0.0.0.0"])
-    g.add_edge("10.0.0.1", "10.0.0.2", metric=10, area="0.0.0.0", link_type="point-to-point")
+    g.add_edge(
+        "10.0.0.1", "10.0.0.2", metric=10, area="0.0.0.0", link_type="point-to-point"
+    )
     return g
 
 
@@ -193,7 +195,9 @@ def test_history_store_migrates_existing_db_and_queries_events(tmp_path) -> None
             }
         ],
     )
-    run_id = store.record(g, diff, run_id="run-1", timestamp="2026-11-21T10:15:00+00:00")
+    run_id = store.record(
+        g, diff, run_id="run-1", timestamp="2026-11-21T10:15:00+00:00"
+    )
     assert run_id == "run-1"
 
     all_events, total = store.query_events()
@@ -220,17 +224,46 @@ def test_history_store_migrates_existing_db_and_queries_events(tmp_path) -> None
 
 
 def test_suspect_unaccepted_run_never_records_events(tmp_path) -> None:
-    engine = GraphEngine(data_dir=tmp_path, history=HistoryConfig(enabled=True, max_runs=100))
+    engine = GraphEngine(
+        data_dir=tmp_path, history=HistoryConfig(enabled=True, max_runs=100)
+    )
     p1 = {
         "metadata": {},
         "nodes": [
-            {"id": "10.0.0.1", "type": "router", "areas": ["0.0.0.0"], "resolved": True},
-            {"id": "10.0.0.2", "type": "router", "areas": ["0.0.0.0"], "resolved": True},
-            {"id": "10.0.0.3", "type": "router", "areas": ["0.0.0.0"], "resolved": True},
+            {
+                "id": "10.0.0.1",
+                "type": "router",
+                "areas": ["0.0.0.0"],
+                "resolved": True,
+            },
+            {
+                "id": "10.0.0.2",
+                "type": "router",
+                "areas": ["0.0.0.0"],
+                "resolved": True,
+            },
+            {
+                "id": "10.0.0.3",
+                "type": "router",
+                "areas": ["0.0.0.0"],
+                "resolved": True,
+            },
         ],
         "edges": [
-            {"source": "10.0.0.1", "target": "10.0.0.2", "metric": 10, "area": "0.0.0.0", "link_type": "point-to-point"},
-            {"source": "10.0.0.2", "target": "10.0.0.3", "metric": 10, "area": "0.0.0.0", "link_type": "point-to-point"},
+            {
+                "source": "10.0.0.1",
+                "target": "10.0.0.2",
+                "metric": 10,
+                "area": "0.0.0.0",
+                "link_type": "point-to-point",
+            },
+            {
+                "source": "10.0.0.2",
+                "target": "10.0.0.3",
+                "metric": 10,
+                "area": "0.0.0.0",
+                "link_type": "point-to-point",
+            },
         ],
     }
     engine.process(p1)
@@ -239,7 +272,12 @@ def test_suspect_unaccepted_run_never_records_events(tmp_path) -> None:
     p_suspect = {
         "metadata": {},
         "nodes": [
-            {"id": "10.0.0.1", "type": "router", "areas": ["0.0.0.0"], "resolved": True},
+            {
+                "id": "10.0.0.1",
+                "type": "router",
+                "areas": ["0.0.0.0"],
+                "resolved": True,
+            },
         ],
         "edges": [],
     }

@@ -63,7 +63,9 @@ def frr_json_to_ingest_payload(
             flags = lsa.get("routerLsaFlags") or {}
             router_lsas.append(
                 {
-                    "router_id": str(lsa.get("advertisingRouter") or lsa.get("linkStateId") or ""),
+                    "router_id": str(
+                        lsa.get("advertisingRouter") or lsa.get("linkStateId") or ""
+                    ),
                     "area": area,
                     "age": lsa.get("lsaAge"),
                     "abr": bool(flags.get("abr", False)),
@@ -123,7 +125,11 @@ class PassiveExporter:
         timeout: float = 10.0,
     ) -> None:
         self.ingest_url = ingest_url
-        self.token = token if token is not None else os.environ.get("OSPF_MONITOR_INGEST_TOKEN", "")
+        self.token = (
+            token
+            if token is not None
+            else os.environ.get("OSPF_MONITOR_INGEST_TOKEN", "")
+        )
         self.timeout = timeout
         self._last_digest: str | None = None
 
@@ -135,7 +141,9 @@ class PassiveExporter:
     ) -> bool:
         """Convert FRR JSON dicts and POST only if the canonical LSDB digest changed."""
         payload = frr_json_to_ingest_payload(router_json, network_json, external_json)
-        body = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        body = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode(
+            "utf-8"
+        )
         digest = hashlib.sha256(body).hexdigest()
         if digest == self._last_digest:
             return False
@@ -143,7 +151,9 @@ class PassiveExporter:
         headers = {"Content-Type": "application/json; charset=utf-8"}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
-        req = urllib.request.Request(self.ingest_url, data=body, headers=headers, method="POST")
+        req = urllib.request.Request(
+            self.ingest_url, data=body, headers=headers, method="POST"
+        )
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 if 200 <= getattr(resp, "status", 200) < 300:
@@ -161,7 +171,9 @@ def _vtysh_json(cmd: str) -> dict[str, Any]:
 
 def main() -> None:  # pragma: no cover - runtime daemon entry point
     logging.basicConfig(level=logging.INFO)
-    url = os.environ.get("OSPF_TOPOVIZ_INGEST_URL", "http://127.0.0.1:8080/api/ingest/lsdb")
+    url = os.environ.get(
+        "OSPF_TOPOVIZ_INGEST_URL", "http://127.0.0.1:8080/api/ingest/lsdb"
+    )
     interval = float(os.environ.get("OSPF_PASSIVE_POLL_SECONDS", "2.0"))
     exp = PassiveExporter(ingest_url=url)
     while True:

@@ -37,7 +37,9 @@ def test_webhook_slack_payload_format_and_severity_filter() -> None:
         min_severity="warning",
     )
     notifier = WebhookNotifier(cfg)
-    payload = notifier.format_payload("OSPF Changed", "1 link down", "critical", {"target": "OSPF"})
+    payload = notifier.format_payload(
+        "OSPF Changed", "1 link down", "critical", {"target": "OSPF"}
+    )
     assert "blocks" in payload
     assert "*OSPF Changed*" in payload["blocks"][0]["text"]["text"]
 
@@ -59,7 +61,9 @@ def test_webhook_slack_payload_format_and_severity_filter() -> None:
 
 def test_webhook_teams_discord_generic_formats() -> None:
     for fmt, key in (("teams", "@type"), ("discord", "content"), ("generic", "title")):
-        n = WebhookNotifier(WebhookConfig(enabled=True, url="https://x.test", format=fmt))
+        n = WebhookNotifier(
+            WebhookConfig(enabled=True, url="https://x.test", format=fmt)
+        )
         p = n.format_payload("Title", "Body", "warning")
         assert key in p
 
@@ -78,11 +82,17 @@ def test_webhook_event_type_filter_skips_unsubscribed_events() -> None:
 
 def test_dispatcher_routes_to_telegram_and_multiple_webhooks_without_raising() -> None:
     tg = MagicMock(spec=TelegramNotifier)
-    tg.config = TelegramConfig(enabled=True, bot_token="t", chat_id="1", min_severity="info")
+    tg.config = TelegramConfig(
+        enabled=True, bot_token="t", chat_id="1", min_severity="info"
+    )
     tg.send_alert.return_value = True
 
-    wh_fail = WebhookNotifier(WebhookConfig(name="bad", enabled=True, url="https://bad.invalid"))
-    wh_ok = WebhookNotifier(WebhookConfig(name="good", enabled=True, url="https://good.test"))
+    wh_fail = WebhookNotifier(
+        WebhookConfig(name="bad", enabled=True, url="https://bad.invalid")
+    )
+    wh_ok = WebhookNotifier(
+        WebhookConfig(name="good", enabled=True, url="https://good.test")
+    )
 
     with (
         patch.object(wh_fail, "send_alert", side_effect=RuntimeError("boom")),

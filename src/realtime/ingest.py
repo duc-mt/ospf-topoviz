@@ -35,7 +35,9 @@ logger = logging.getLogger("ospf_tracker.realtime.ingest")
 
 def _is_loopback(host: str) -> bool:
     clean = host.strip().split("%", 1)[0]
-    if clean in ("localhost", ""):
+    if not clean:
+        return False
+    if clean == "localhost":
         return True
     try:
         return ipaddress.ip_address(clean).is_loopback
@@ -73,7 +75,11 @@ def lsdb_from_payload(
 
     router_lsas: list[RouterLsa] = []
     for item in raw_routers:
-        if not isinstance(item, dict) or not item.get("router_id") or "area" not in item:
+        if (
+            not isinstance(item, dict)
+            or not item.get("router_id")
+            or "area" not in item
+        ):
             raise ValueError("each router_lsa requires 'router_id' and 'area'")
         links = []
         for lk in item.get("links") or ():
@@ -84,7 +90,9 @@ def lsdb_from_payload(
                     kind=str(lk["kind"]),
                     link_id=str(lk["link_id"]),
                     metric=_opt_int(lk.get("metric")),
-                    link_data=str(lk["link_data"]) if lk.get("link_data") is not None else None,
+                    link_data=str(lk["link_data"])
+                    if lk.get("link_data") is not None
+                    else None,
                 )
             )
         router_lsas.append(
@@ -138,19 +146,29 @@ def lsdb_from_payload(
 
     te_lsas: list[TeLinkLsa] = []
     for item in raw_lsdb.get("te_lsas") or ():
-        if not isinstance(item, dict) or not item.get("adv_router") or not item.get("link_id"):
+        if (
+            not isinstance(item, dict)
+            or not item.get("adv_router")
+            or not item.get("link_id")
+        ):
             raise ValueError("each te_lsa requires 'adv_router' and 'link_id'")
         te_lsas.append(
             TeLinkLsa(
                 adv_router=str(item["adv_router"]),
                 area=dotted_area(str(item.get("area") or "0.0.0.0")),
                 link_id=str(item["link_id"]),
-                local_ip=str(item["local_ip"]) if item.get("local_ip") is not None else None,
-                remote_ip=str(item["remote_ip"]) if item.get("remote_ip") is not None else None,
+                local_ip=str(item["local_ip"])
+                if item.get("local_ip") is not None
+                else None,
+                remote_ip=str(item["remote_ip"])
+                if item.get("remote_ip") is not None
+                else None,
                 te_metric=_opt_int(item.get("te_metric")),
                 max_bw_bps=_opt_float(item.get("max_bw_bps")),
                 max_reservable_bw_bps=_opt_float(item.get("max_reservable_bw_bps")),
-                unreserved_bw_bps=[float(x) for x in (item.get("unreserved_bw_bps") or ())],
+                unreserved_bw_bps=[
+                    float(x) for x in (item.get("unreserved_bw_bps") or ())
+                ],
                 admin_groups=_opt_int(item.get("admin_groups")),
                 srlgs=sorted({int(x) for x in (item.get("srlgs") or ())}),
                 age=_opt_int(item.get("age")),
@@ -253,7 +271,9 @@ class IngestCoordinator:
             return self._explicit_token
         return str(os.environ.get(self._token_env) or "")
 
-    def verify_token(self, auth_header: str | None, remote_host: str = "127.0.0.1") -> bool:
+    def verify_token(
+        self, auth_header: str | None, remote_host: str = "127.0.0.1"
+    ) -> bool:
         """Enforce Bearer token auth whenever configured or exposed beyond loopback."""
         expected = self.configured_token()
         if not expected:

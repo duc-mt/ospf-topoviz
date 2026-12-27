@@ -186,6 +186,8 @@ const storageOf = w => { const s = {}; for (let i = 0; i < w.localStorage.length
   };
   // no saved choice, no matchMedia: starts in "auto", which resolves to dark
   let t1 = open(plainFile); await wait(130);
+  // initial fit on the 19-node fixture sits at k ≈ 0.47 (< 0.5 LOD threshold for cost pills); zoom in once so pills are drawn
+  t1.window.document.getElementById('b-zin').click(); await wait(50);
   T.initial = snap(t1);
   // the button cycles auto -> light -> dark -> auto, saving each choice
   const btn = t1.window.document.getElementById('b-theme');

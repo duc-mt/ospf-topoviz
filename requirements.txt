@@ -1,4 +1,4 @@
-# Python 3.10+ ; pyATS/Genie supports Linux and macOS (use WSL2 on Windows).
+# Python 3.11+ ; pyATS/Genie supports Linux and macOS (use WSL2 on Windows).
 # System package also required: Graphviz ("dot") - apt install graphviz / brew install graphviz
 netmiko>=4.3,<5
 pyats[library]>=24.1

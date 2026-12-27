@@ -161,9 +161,7 @@ def merge_lsdbs(lsdbs: Sequence[Lsdb]) -> Lsdb:
             key = (lsa.adv_router, lsa.prefix, area)
             current = nssa.get(key)
             if current is None or _is_newer(lsa, current):
-                nssa[key] = (
-                    lsa if lsa.area in (None, area) else replace(lsa, area=area)
-                )
+                nssa[key] = lsa if lsa.area in (None, area) else replace(lsa, area=area)
         for lsa in lsdb.te_lsas:
             seen += 1
             area = _area_key(lsa.area)
@@ -501,9 +499,7 @@ class OSPFParser(BaseParser):
         return counts
 
     @staticmethod
-    def _attach_te(
-        edges: dict[tuple[str, str], dict], lsdb: Lsdb, limit: int
-    ) -> int:
+    def _attach_te(edges: dict[tuple[str, str], dict], lsdb: Lsdb, limit: int) -> int:
         """Attach Type 10 Opaque Area TE & SRLG metadata onto matching edges and parallel links."""
         attached = 0
         for lsa in lsdb.te_lsas:
@@ -540,11 +536,6 @@ class OSPFParser(BaseParser):
                             break
                     if not matched_parallel and "te" not in edge:
                         edge["te"] = te_payload
-                if "te" not in edge:
-                    edge["te"] = dict(te_payload)
-                elif matched_parallel and lsa.srlgs:
-                    merged_srlgs = set(edge["te"].get("srlgs") or ()) | set(lsa.srlgs)
-                    edge["te"]["srlgs"] = sorted(merged_srlgs)
             else:
                 edge["te"] = te_payload
             attached += 1
@@ -864,7 +855,9 @@ class OSPFParser(BaseParser):
         ``parallel_links`` so a drawing can show ``[2x]`` and break it down.
         """
         seen = {kept.get("interface_address")}
-        seen.update(item.get("interface_address") for item in kept.get("parallel_links") or ())
+        seen.update(
+            item.get("interface_address") for item in kept.get("parallel_links") or ()
+        )
         seen.discard(None)
         entry = {"metric": other["metric"]}
         if other.get("interface_address"):

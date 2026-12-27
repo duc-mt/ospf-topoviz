@@ -194,7 +194,9 @@ class RawLSDB:
     routes: str = ""  # OSPF routing-table output ("" = not collected or not supported on this platform)
     external: str = ""  # AS-External (Type 5) LSA output ("" = not collected or not supported on this platform)
     nssa: str = ""  # NSSA-External (Type 7) LSA output ("" = not collected or not supported on this platform)
-    opaque_te: str = ""  # Type 10 Opaque Area TE LSA output ("" = not collected or not supported)
+    opaque_te: str = (
+        ""  # Type 10 Opaque Area TE LSA output ("" = not collected or not supported)
+    )
 
 
 class BasePoller(ABC):
@@ -550,7 +552,9 @@ class PollingOptions:
     neighbors: bool = True  # also read each router's neighbour table (adjacency state, interface names)
     routes: bool = True  # also read each router's OSPF routing table (to check it against the LSDB)
     external: bool = False  # also read the AS-External (Type 5) / NSSA-External (Type 7) LSAs: off, they can be huge
-    opaque_te: bool = False  # also read Type 10 Opaque Area TE & SRLG LSAs (RFC 3630 / RFC 4203)
+    opaque_te: bool = (
+        False  # also read Type 10 Opaque Area TE & SRLG LSAs (RFC 3630 / RFC 4203)
+    )
 
     @classmethod
     def from_settings(cls, section: dict[str, Any] | None) -> PollingOptions:

@@ -35,7 +35,9 @@ def render_prometheus_metrics(
         gen_ts = graph.graph.get("generated_at") or graph.graph.get("parsed_at")
         if isinstance(gen_ts, str):
             try:
-                last_ts = datetime.fromisoformat(gen_ts.replace("Z", "+00:00")).timestamp()
+                last_ts = datetime.fromisoformat(
+                    gen_ts.replace("Z", "+00:00")
+                ).timestamp()
             except ValueError:
                 last_ts = 0.0
 

@@ -68,7 +68,9 @@ def test_file_poller_reads_optional_opaque_te_lsdb_txt(tmp_path) -> None:
     raw = FilePoller(tmp_path / "vyos", device_type="vyos").poll()
     assert "Opaque Area Link" in raw.opaque_te
     parser = OSPFParser(device_type="vyos")
-    lsdb = parser.parse_lsdb(raw.router, raw.network, raw.external, raw.nssa, raw.opaque_te)
+    lsdb = parser.parse_lsdb(
+        raw.router, raw.network, raw.external, raw.nssa, raw.opaque_te
+    )
     assert len(lsdb.te_lsas) == 1
     assert lsdb.te_lsas[0].te_metric == 15
 
@@ -195,15 +197,30 @@ def test_te_attaches_to_matching_parallel_link_by_local_ip() -> None:
                 router_id="10.0.0.1",
                 area="0.0.0.0",
                 links=[
-                    LinkRecord(kind=KIND_P2P, link_id="10.0.0.2", metric=10, link_data="10.12.1.1"),
-                    LinkRecord(kind=KIND_P2P, link_id="10.0.0.2", metric=20, link_data="10.12.2.1"),
+                    LinkRecord(
+                        kind=KIND_P2P,
+                        link_id="10.0.0.2",
+                        metric=10,
+                        link_data="10.12.1.1",
+                    ),
+                    LinkRecord(
+                        kind=KIND_P2P,
+                        link_id="10.0.0.2",
+                        metric=20,
+                        link_data="10.12.2.1",
+                    ),
                 ],
             ),
             RouterLsa(
                 router_id="10.0.0.2",
                 area="0.0.0.0",
                 links=[
-                    LinkRecord(kind=KIND_P2P, link_id="10.0.0.1", metric=10, link_data="10.12.1.2"),
+                    LinkRecord(
+                        kind=KIND_P2P,
+                        link_id="10.0.0.1",
+                        metric=10,
+                        link_data="10.12.1.2",
+                    ),
                 ],
             ),
         ],
@@ -222,7 +239,9 @@ def test_te_attaches_to_matching_parallel_link_by_local_ip() -> None:
     )
     parsed = OSPFParser.build_topology(lsdb)
     edge = next(
-        e for e in parsed["edges"] if e["source"] == "10.0.0.1" and e["target"] == "10.0.0.2"
+        e
+        for e in parsed["edges"]
+        if e["source"] == "10.0.0.1" and e["target"] == "10.0.0.2"
     )
     assert edge["parallel_links"][0]["te"]["te_metric"] == 55
     assert edge["parallel_links"][0]["te"]["srlgs"] == [42]
@@ -235,8 +254,16 @@ def test_compare_detects_te_metric_bandwidth_and_srlg_changes(tmp_path) -> None:
     def make_graph(te_metric: int, bw: float, srlgs: list[int]):
         lsdb = Lsdb(
             router_lsas=[
-                RouterLsa("10.0.0.1", "0.0.0.0", [LinkRecord(KIND_P2P, "10.0.0.2", 10, "10.12.0.1")]),
-                RouterLsa("10.0.0.2", "0.0.0.0", [LinkRecord(KIND_P2P, "10.0.0.1", 10, "10.12.0.2")]),
+                RouterLsa(
+                    "10.0.0.1",
+                    "0.0.0.0",
+                    [LinkRecord(KIND_P2P, "10.0.0.2", 10, "10.12.0.1")],
+                ),
+                RouterLsa(
+                    "10.0.0.2",
+                    "0.0.0.0",
+                    [LinkRecord(KIND_P2P, "10.0.0.1", 10, "10.12.0.2")],
+                ),
             ],
             te_lsas=[
                 TeLinkLsa(
@@ -250,7 +277,9 @@ def test_compare_detects_te_metric_bandwidth_and_srlg_changes(tmp_path) -> None:
                 )
             ],
         )
-        return GraphEngine(data_dir=tmp_path).build_graph(OSPFParser.build_topology(lsdb))
+        return GraphEngine(data_dir=tmp_path).build_graph(
+            OSPFParser.build_topology(lsdb)
+        )
 
     engine = GraphEngine(data_dir=tmp_path)
     g1 = make_graph(10, 1_000_000_000.0, [100])
@@ -317,7 +346,163 @@ def test_correlation_flags_srlg_shared_risk_on_ecmp_paths(tmp_path) -> None:
     report = correlate(graph)
     srlg_warns = [f for f in report.findings if f.kind == SRLG_SHARED_RISK]
     assert len(srlg_warns) >= 1
-    assert any(f.severity == WARNING and 100 in (f.data.get("shared_srlgs") or []) for f in srlg_warns)
+    assert any(
+        f.severity == WARNING and 100 in (f.data.get("shared_srlgs") or [])
+        for f in srlg_warns
+    )
 
     scene = build_scene(graph, TopologyDiff())
     assert 100 in scene["meta"]["srlgs"]
+
+
+def test_te_attaches_to_primary_link_when_parallel_links_exist() -> None:
+    from src.vendors.base import KIND_P2P, LinkRecord, RouterLsa
+
+    lsdb = Lsdb(
+        router_lsas=[
+            RouterLsa(
+                router_id="10.0.0.1",
+                area="0.0.0.0",
+                links=[
+                    LinkRecord(
+                        kind=KIND_P2P,
+                        link_id="10.0.0.2",
+                        metric=10,
+                        link_data="10.12.1.1",
+                    ),
+                    LinkRecord(
+                        kind=KIND_P2P,
+                        link_id="10.0.0.2",
+                        metric=20,
+                        link_data="10.12.2.1",
+                    ),
+                ],
+            ),
+            RouterLsa(
+                router_id="10.0.0.2",
+                area="0.0.0.0",
+                links=[
+                    LinkRecord(
+                        kind=KIND_P2P,
+                        link_id="10.0.0.1",
+                        metric=10,
+                        link_data="10.12.1.2",
+                    ),
+                ],
+            ),
+        ],
+        te_lsas=[
+            TeLinkLsa(
+                adv_router="10.0.0.1",
+                area="0.0.0.0",
+                link_id="10.0.0.2",
+                local_ip="10.12.1.1",
+                remote_ip="10.12.1.2",
+                te_metric=15,
+                max_bw_bps=10_000_000_000.0,
+                srlgs=[100],
+            )
+        ],
+    )
+    parsed = OSPFParser.build_topology(lsdb)
+    edge = next(
+        e
+        for e in parsed["edges"]
+        if e["source"] == "10.0.0.1" and e["target"] == "10.0.0.2"
+    )
+    assert edge["te"]["te_metric"] == 15
+    assert edge["te"]["local_ip"] == "10.12.1.1"
+    assert edge["te"]["srlgs"] == [100]
+    assert "te" not in edge["parallel_links"][0]
+
+
+def test_te_parallel_and_primary_attachment_is_order_independent() -> None:
+    from src.vendors.base import KIND_P2P, LinkRecord, RouterLsa
+
+    def make_lsdb(te_lsas: list[TeLinkLsa]) -> Lsdb:
+        return Lsdb(
+            router_lsas=[
+                RouterLsa(
+                    router_id="10.0.0.1",
+                    area="0.0.0.0",
+                    links=[
+                        LinkRecord(
+                            kind=KIND_P2P,
+                            link_id="10.0.0.2",
+                            metric=10,
+                            link_data="10.12.1.1",
+                        ),
+                        LinkRecord(
+                            kind=KIND_P2P,
+                            link_id="10.0.0.2",
+                            metric=20,
+                            link_data="10.12.2.1",
+                        ),
+                    ],
+                ),
+                RouterLsa(
+                    router_id="10.0.0.2",
+                    area="0.0.0.0",
+                    links=[
+                        LinkRecord(
+                            kind=KIND_P2P,
+                            link_id="10.0.0.1",
+                            metric=10,
+                            link_data="10.12.1.2",
+                        ),
+                    ],
+                ),
+            ],
+            te_lsas=te_lsas,
+        )
+
+    primary_te = TeLinkLsa(
+        adv_router="10.0.0.1",
+        area="0.0.0.0",
+        link_id="10.0.0.2",
+        local_ip="10.12.1.1",
+        remote_ip="10.12.1.2",
+        te_metric=15,
+        srlgs=[100],
+    )
+    secondary_te = TeLinkLsa(
+        adv_router="10.0.0.1",
+        area="0.0.0.0",
+        link_id="10.0.0.2",
+        local_ip="10.12.2.1",
+        remote_ip="10.12.2.2",
+        te_metric=55,
+        srlgs=[42],
+    )
+
+    sec_only_parsed = OSPFParser.build_topology(make_lsdb([secondary_te]))
+    sec_only_edge = next(
+        e
+        for e in sec_only_parsed["edges"]
+        if e["source"] == "10.0.0.1" and e["target"] == "10.0.0.2"
+    )
+    assert "te" not in sec_only_edge
+    assert sec_only_edge["parallel_links"][0]["te"]["te_metric"] == 55
+    assert sec_only_edge["parallel_links"][0]["te"]["srlgs"] == [42]
+
+    first = next(
+        e
+        for e in OSPFParser.build_topology(make_lsdb([primary_te, secondary_te]))[
+            "edges"
+        ]
+        if e["source"] == "10.0.0.1" and e["target"] == "10.0.0.2"
+    )
+    second = next(
+        e
+        for e in OSPFParser.build_topology(make_lsdb([secondary_te, primary_te]))[
+            "edges"
+        ]
+        if e["source"] == "10.0.0.1" and e["target"] == "10.0.0.2"
+    )
+    for edge in (first, second):
+        assert edge["te"]["te_metric"] == 15
+        assert edge["te"]["local_ip"] == "10.12.1.1"
+        assert edge["te"]["srlgs"] == [100]
+        assert edge["parallel_links"][0]["te"]["te_metric"] == 55
+        assert edge["parallel_links"][0]["te"]["local_ip"] == "10.12.2.1"
+        assert edge["parallel_links"][0]["te"]["srlgs"] == [42]
