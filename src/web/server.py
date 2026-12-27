@@ -691,15 +691,45 @@ class WebApp:
     def _ingest_lsdb(
         self, body: bytes, headers: dict[str, str], client_host: str
     ) -> Response:
-        auth = None
-        for k, v in headers.items():
-            if k.lower() == "authorization":
-                auth = v
-                break
-        if not self.ingest.verify_token(auth, remote_host=client_host):
+        lower_headers = {k.lower(): v for k, v in headers.items()}
+        if not self.ingest.verify_token(
+            lower_headers.get("authorization"), remote_host=client_host
+        ):
             raise ApiError(
                 HTTPStatus.UNAUTHORIZED,
                 "unauthorized: valid Bearer token required",
+            )
+        sec_fetch_site = lower_headers.get("sec-fetch-site")
+        if sec_fetch_site is not None and sec_fetch_site.strip().lower() not in (
+            "same-origin",
+            "none",
+        ):
+            raise ApiError(
+                HTTPStatus.FORBIDDEN,
+                "cross-site ingest requests are not allowed",
+            )
+        origin = (lower_headers.get("origin") or "").strip()
+        if origin:
+            parsed_origin = urlsplit(origin)
+            req_host = (lower_headers.get("host") or "").strip().lower()
+            if (
+                origin.lower() == "null"
+                or parsed_origin.scheme not in ("http", "https")
+                or not parsed_origin.netloc
+                or not req_host
+                or parsed_origin.netloc.lower() != req_host
+            ):
+                raise ApiError(
+                    HTTPStatus.FORBIDDEN,
+                    "cross-origin ingest requests are not allowed",
+                )
+        media_type = (
+            (lower_headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+        )
+        if media_type != "application/json":
+            raise ApiError(
+                HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                "Content-Type must be application/json",
             )
         if not body:
             raise ApiError(HTTPStatus.BAD_REQUEST, "empty JSON body")
@@ -761,7 +791,7 @@ class _Handler(BaseHTTPRequestHandler):
             if clen > 0:
                 body = self.rfile.read(clen)
         headers = dict(self.headers.items())
-        client_host = self.client_address[0] if self.client_address else "127.0.0.1"
+        client_host = self.client_address[0] if self.client_address else ""
         response = app.handle(
             self.command,
             self.path,

@@ -35,7 +35,9 @@ logger = logging.getLogger("ospf_tracker.realtime.ingest")
 
 def _is_loopback(host: str) -> bool:
     clean = host.strip().split("%", 1)[0]
-    if clean in ("localhost", ""):
+    if not clean:
+        return False
+    if clean == "localhost":
         return True
     try:
         return ipaddress.ip_address(clean).is_loopback
