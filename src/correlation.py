@@ -183,6 +183,8 @@ class SpfResult:
                 found.append([node, *tail])
                 return
             for pred in sorted(self.preds.get(node, ()), key=node_sort_key):
+                if pred == node or pred in tail:
+                    continue
                 walk(pred, [node, *tail])
 
         walk(target, [])
@@ -196,7 +198,8 @@ def _usable(attrs: dict[str, Any], area: str | None) -> bool:
         return False
     if area is not None and attrs.get("area") != area:
         return False
-    return isinstance(attrs.get("metric"), int)
+    metric = attrs.get("metric")
+    return isinstance(metric, int) and not isinstance(metric, bool) and metric >= 0
 
 
 def spf(graph: nx.DiGraph, source: str, area: str | None = None) -> SpfResult:
@@ -206,14 +209,23 @@ def spf(graph: nx.DiGraph, source: str, area: str | None = None) -> SpfResult:
     ``area`` restricts the walk to links of one area (intra-area routes are calculated per area).
     The first hop of a path is the first *router* after ``source`` (a shared segment is looked through).
     """
+
+    def _prio(node: str) -> tuple[int, tuple]:
+        return (
+            0 if graph.nodes[node].get("type") == "network" else 1,
+            node_sort_key(node),
+        )
+
     dist = {source: 0}
     first: dict[str, set[str]] = {source: set()}
     preds: dict[str, set[str]] = {source: set()}
-    heap: list[tuple[int, tuple, str]] = [(0, node_sort_key(source), source)]
+    settled: set[str] = set()
+    heap: list[tuple[int, tuple[int, tuple], str]] = [(0, _prio(source), source)]
     while heap:
         d, _key, u = heapq.heappop(heap)
         if d > dist[u]:
             continue
+        settled.add(u)
         for v, attrs in graph.adj[u].items():
             if not _usable(attrs, area):
                 continue
@@ -228,9 +240,13 @@ def spf(graph: nx.DiGraph, source: str, area: str | None = None) -> SpfResult:
                 hops = set(first[u])
             if v not in dist or nd < dist[v]:
                 dist[v], first[v], preds[v] = nd, hops, {u}
-                heapq.heappush(heap, (nd, node_sort_key(v), v))
+                heapq.heappush(heap, (nd, _prio(v), v))
             elif nd == dist[v]:
-                first[v] |= hops
+                added = hops - first[v]
+                if added:
+                    first[v] |= added
+                    if v in settled:
+                        heapq.heappush(heap, (nd, _prio(v), v))
                 preds[v].add(u)
     return SpfResult(source, dist, first, preds)
 

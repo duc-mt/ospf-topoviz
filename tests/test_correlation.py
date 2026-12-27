@@ -735,3 +735,77 @@ def test_trace_from_a_chosen_router_uses_only_the_lsdb():
 def test_trace_rejects_bad_input(target, source):
     with pytest.raises(ValueError):
         trace_prefix(graph_of(square()), [detail_a()], target, source)
+
+
+# ============================================================ Phase 2: H1
+def test_spf_first_hops_includes_transit_network_ecmp_path_downstream():
+    E, F = "10.0.0.5", "10.0.0.6"
+    lsdb = Lsdb(
+        router_lsas=[
+            router(A, [p2p(E, "10.1.5.1", 10), p2p(C, "10.1.3.1", 10)]),
+            router(E, [p2p(A, "10.1.5.5", 10), p2p(D, "10.4.5.5", 10)]),
+            router(
+                C,
+                [
+                    p2p(A, "10.1.3.3", 10),
+                    LinkRecord(
+                        kind=KIND_TRANSIT,
+                        link_id="10.34.0.3",
+                        link_data="10.34.0.3",
+                        metric=10,
+                    ),
+                ],
+            ),
+            router(
+                D,
+                [
+                    p2p(E, "10.4.5.4", 10),
+                    LinkRecord(
+                        kind=KIND_TRANSIT,
+                        link_id="10.34.0.3",
+                        link_data="10.34.0.4",
+                        metric=10,
+                    ),
+                    p2p(F, "10.4.6.4", 10),
+                ],
+            ),
+            router(F, [p2p(D, "10.4.6.6", 10)]),
+        ],
+        network_lsas=[
+            NetworkLsa(
+                address="10.34.0.3",
+                dr=C,
+                area=AREA0,
+                mask="255.255.255.0",
+                attached=[C, D],
+                seq=-2147483645,
+                age=10,
+            )
+        ],
+        process_ids=["1"],
+        router_id=A,
+    )
+    tree = spf(graph_of(lsdb), A)
+    assert tree.dist[D] == 20
+    assert tree.dist[F] == 30
+    assert tree.first_hops[D] == {E, C}
+    assert tree.first_hops[F] == {E, C}
+
+
+def test_spf_ignores_negative_metric_edges_and_paths_handles_zero_cost_cycle():
+    import networkx as nx
+
+    g_neg = nx.DiGraph()
+    g_neg.add_node(A, type="router")
+    g_neg.add_node(B, type="router")
+    g_neg.add_edge(A, B, metric=-5)
+    assert B not in spf(g_neg, A).dist
+
+    g_cyc = nx.DiGraph()
+    for n in (A, B, C, D):
+        g_cyc.add_node(n, type="router")
+    g_cyc.add_edge(A, B, metric=0)
+    g_cyc.add_edge(B, C, metric=0)
+    g_cyc.add_edge(C, B, metric=0)
+    g_cyc.add_edge(C, D, metric=1)
+    assert spf(g_cyc, A).paths(D) == [[A, B, C, D]]
