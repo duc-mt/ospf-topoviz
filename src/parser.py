@@ -690,6 +690,52 @@ class OSPFParser(BaseParser):
             neighbor.state == "2-Way" and neighbor.role == "DROther"
         )
 
+    @staticmethod
+    def _match_neighbor_link(
+        nodes: dict,
+        edges: dict,
+        router: str,
+        segments: list[str],
+        nbr,
+    ) -> tuple[str, str] | None:
+        """Match a neighbor entry to its outgoing edge, using subnet containment for shared segments."""
+        addr = None
+        if nbr.address:
+            try:
+                addr = ipaddress.ip_address(nbr.address)
+            except ValueError:
+                addr = None
+        if addr is not None:
+            best_seg: str | None = None
+            best_len = -1
+            for seg in segments:
+                if (seg, nbr.router_id) not in edges:
+                    continue
+                prefix = nodes[seg].get("prefix")
+                if not prefix:
+                    continue
+                try:
+                    net = ipaddress.ip_network(prefix, strict=False)
+                except ValueError:
+                    continue
+                if (
+                    net.version == addr.version
+                    and addr in net
+                    and net.prefixlen > best_len
+                ):
+                    best_len = net.prefixlen
+                    best_seg = seg
+            if best_seg is not None:
+                return (router, best_seg)
+        if (router, nbr.router_id) in edges and nodes[nbr.router_id][
+            "type"
+        ] == "router":
+            return (router, nbr.router_id)
+        return next(
+            ((router, seg) for seg in segments if (seg, nbr.router_id) in edges),
+            None,
+        )
+
     @classmethod
     def _apply_details(
         cls, nodes: dict, edges: dict, details: list[SourceDetail]
@@ -711,41 +757,16 @@ class OSPFParser(BaseParser):
                 b for (a, b) in edges if a == router and nodes[b]["type"] == "network"
             ]
             for nbr in detail.neighbors:
-                if nbr.interface:
-                    if (router, nbr.router_id) in edges and nodes[nbr.router_id][
-                        "type"
-                    ] == "router":
-                        link = (router, nbr.router_id)  # point-to-point
-                    else:  # a shared segment: the router's link to a network that the neighbour is attached to
-                        link = next(
-                            (
-                                (router, seg)
-                                for seg in segments
-                                if (seg, nbr.router_id) in edges
-                            ),
-                            None,
-                        )
-                    if link is not None:
-                        edges[link].setdefault("interface", nbr.interface)
+                link = cls._match_neighbor_link(nodes, edges, router, segments, nbr)
+                if nbr.interface and link is not None:
+                    edges[link].setdefault("interface", nbr.interface)
                 # Colour the link by its adjacency; on a shared segment the worst neighbour decides.
-                shared = (
-                    (router, nbr.router_id)
-                    if (router, nbr.router_id) in edges
-                    else next(
-                        (
-                            (router, seg)
-                            for seg in segments
-                            if (seg, nbr.router_id) in edges
-                        ),
-                        None,
-                    )
-                )
-                if shared is not None:
-                    current = edges[shared].get("nbr_state")
+                if link is not None:
+                    current = edges[link].get("nbr_state")
                     if current is None or state_severity(nbr.state) > state_severity(
                         current
                     ):
-                        edges[shared]["nbr_state"] = nbr.state
+                        edges[link]["nbr_state"] = nbr.state
                 if cls._is_adjacency_problem(nbr):
                     issues.append(
                         {
