@@ -536,11 +536,6 @@ class OSPFParser(BaseParser):
                             break
                     if not matched_parallel and "te" not in edge:
                         edge["te"] = te_payload
-                if "te" not in edge:
-                    edge["te"] = dict(te_payload)
-                elif matched_parallel and lsa.srlgs:
-                    merged_srlgs = set(edge["te"].get("srlgs") or ()) | set(lsa.srlgs)
-                    edge["te"]["srlgs"] = sorted(merged_srlgs)
             else:
                 edge["te"] = te_payload
             attached += 1
