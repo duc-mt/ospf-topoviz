@@ -108,7 +108,7 @@ class NotifierDispatcher:
         if self.telegram is not None and self.telegram.config.enabled:
             sinks.append(self.telegram)
         for wh in self.webhooks:
-            if wh.config.enabled and wh.matches_events(events):
+            if wh.config.enabled and wh.matches_events(events, level=level):
                 sinks.append(wh)
 
         for sink in sinks:

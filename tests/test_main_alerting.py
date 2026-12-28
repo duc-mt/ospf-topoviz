@@ -534,3 +534,59 @@ def test_dispatch_alerts_distinguishes_dry_run_from_guard_tripped() -> None:
     kwargs = mock_notifier.send_alert.call_args.kwargs
     assert kwargs.get("level") == "critical"
     assert "guard threshold tripped" in kwargs.get("message", "")
+
+
+def test_main_crash_and_abort_dispatch_to_webhooks_via_dispatcher(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import yaml
+
+    from src.notifier.webhook import WebhookNotifier
+
+    monkeypatch.delenv("TELEGRAM_ENABLED", raising=False)
+    cfg = tmp_path / "settings.yaml"
+    cfg.write_text(
+        yaml.safe_dump(
+            {
+                "alerting": {
+                    "enabled": True,
+                    "telegram": {"enabled": False},
+                    "webhooks": [
+                        {
+                            "name": "noc",
+                            "enabled": True,
+                            "url": "https://hooks.example.test/1",
+                            "events": ["link_down"],
+                        }
+                    ],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    sent: list[dict] = []
+
+    def fake_send(self, title, message, level="warning", **kwargs):
+        sent.append({"title": title, "message": message, "level": level})
+        return True
+
+    monkeypatch.setattr(WebhookNotifier, "send_alert", fake_send)
+
+    def fail_tracker(args, notifier=None):
+        raise TrackerError("seed down")
+
+    monkeypatch.setattr(cli, "run", fail_tracker)
+    assert cli.main(["--config", str(cfg), "--dry-run"]) == cli.EXIT_ERROR
+
+    def fail_crash(args, notifier=None):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(cli, "run", fail_crash)
+    assert cli.main(["--config", str(cfg), "--dry-run"]) == cli.EXIT_UNEXPECTED
+
+    assert len(sent) == 2
+    assert sent[0]["title"] == "OSPF Pipeline Aborted"
+    assert sent[0]["level"] == "critical"
+    assert sent[1]["title"] == "OSPF Pipeline Crash"
+    assert sent[1]["level"] == "critical"

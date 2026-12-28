@@ -62,12 +62,14 @@ class WebhookNotifier(BaseNotifier):
     def __init__(self, config: WebhookConfig) -> None:
         self.config = config
 
-    def matches_events(self, events: Sequence[TopologyEvent]) -> bool:
-        """True if this webhook subscribes to any of the emitted events (or has no event filter)."""
+    def matches_events(
+        self, events: Sequence[TopologyEvent], *, level: str = "warning"
+    ) -> bool:
+        """True if this webhook subscribes to any emitted event, has no filter, or receives a critical alert with no events."""
         if not self.config.events:
             return True
         if not events:
-            return False
+            return level.lower() == "critical"
         wanted = set(self.config.events)
         return any(ev.event_type in wanted for ev in events)
 

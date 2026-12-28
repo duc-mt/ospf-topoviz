@@ -107,3 +107,37 @@ def test_dispatcher_routes_to_telegram_and_multiple_webhooks_without_raising() -
         )
         assert tg.send_alert.called
         assert mock_ok.called
+
+
+def test_event_filtered_webhook_receives_critical_guard_trip_alert_but_skips_info_heartbeat() -> (
+    None
+):
+    from src.graph_engine import TopologyDiff
+    from src.notifier.dispatcher import dispatch_topology_alerts
+
+    wh = WebhookNotifier(
+        WebhookConfig(
+            name="noc",
+            enabled=True,
+            url="https://hooks.example.test/1",
+            min_severity="warning",
+            events=["link_down"],
+        )
+    )
+    assert wh.matches_events((), level="critical") is True
+    assert wh.matches_events((), level="info") is False
+
+    disp = NotifierDispatcher(telegram=None, webhooks=[wh])
+    graph = {"nodes": [{"id": "10.0.0.1"}], "edges": []}
+    guard_diff = TopologyDiff(
+        baseline_updated=False, suspect_reasons=["lost 50% of nodes"]
+    )
+    in_sync_diff = TopologyDiff(baseline_updated=True, suspect_reasons=[])
+
+    with patch.object(wh, "send_alert", return_value=True) as mock_send:
+        dispatch_topology_alerts(disp, guard_diff, graph, events=())
+        assert mock_send.call_count == 1
+        assert mock_send.call_args.kwargs["level"] == "critical"
+
+        dispatch_topology_alerts(disp, in_sync_diff, graph, events=())
+        assert mock_send.call_count == 1

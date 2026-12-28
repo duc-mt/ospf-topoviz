@@ -999,18 +999,45 @@ def build_parsed_topology(
     )
 
 
+def _dispatch_failure_alert(
+    settings: dict[str, Any],
+    notifier: TelegramNotifier | None,
+    *,
+    title: str,
+    message: str,
+    hint: str,
+) -> None:
+    """Dispatch a critical pipeline failure alert across Telegram and webhooks."""
+    if not settings and notifier is None:
+        return
+    from src.notifier.dispatcher import NotifierDispatcher
+
+    dispatcher = NotifierDispatcher.from_settings(
+        settings, telegram=notifier, state_dir=DATA_DIR
+    )
+    if dispatcher.has_alert_sinks():
+        dispatcher.dispatch_alert(
+            title=title,
+            message=message,
+            level="critical",
+            metadata={"hint": hint},
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
     )
+    raw_settings: dict[str, Any] = {}
     notifier: TelegramNotifier | None = None
     try:
         try:
             raw_settings = load_settings(args.config, required=False)
             notifier = build_telegram_notifier(raw_settings)
         except (ConfigError, OSError):
+            raw_settings = {}
             notifier = None
 
         return run(args, notifier=notifier)
@@ -1021,13 +1048,13 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_ERROR
     except TrackerError as exc:
         logger.error("%s", exc)
-        if notifier and notifier.config.enabled:
-            notifier.send_alert(
-                title="OSPF Pipeline Aborted",
-                message=str(exc),
-                level="critical",
-                metadata={"hint": "Tracker error encountered during execution."},
-            )
+        _dispatch_failure_alert(
+            raw_settings,
+            notifier,
+            title="OSPF Pipeline Aborted",
+            message=str(exc),
+            hint="Tracker error encountered during execution.",
+        )
         return EXIT_ERROR
     except KeyboardInterrupt:
         logger.error("Interrupted")
@@ -1036,13 +1063,13 @@ def main(argv: list[str] | None = None) -> int:
         Exception
     ) as exc:  # last-resort guard: log the traceback, return a clean failure code
         logger.exception("Unexpected error")
-        if notifier and notifier.config.enabled:
-            notifier.send_alert(
-                title="OSPF Pipeline Crash",
-                message=f"Unexpected fatal error: {exc}",
-                level="critical",
-                metadata={"hint": "Check stack trace in logs or journalctl."},
-            )
+        _dispatch_failure_alert(
+            raw_settings,
+            notifier,
+            title="OSPF Pipeline Crash",
+            message=f"Unexpected fatal error: {exc}",
+            hint="Check stack trace in logs or journalctl.",
+        )
         return EXIT_UNEXPECTED
 
 
