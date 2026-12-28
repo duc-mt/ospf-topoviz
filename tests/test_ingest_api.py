@@ -426,3 +426,145 @@ def test_ingest_dispatches_alerts_exports_events_and_renders_html(tmp_path) -> N
         "guard threshold tripped"
         in dispatcher.dispatch_alert.call_args.kwargs["message"]
     )
+
+
+def test_lsdb_from_payload_preserves_integer_area_zero() -> None:
+    from src.realtime.ingest import lsdb_from_payload
+
+    payload = {
+        "lsdb": {
+            "router_lsas": [{"router_id": "10.0.0.1", "area": 0, "links": []}],
+            "network_lsas": [
+                {
+                    "address": "10.1.0.1",
+                    "dr": "10.0.0.1",
+                    "area": 0,
+                    "attached": ["10.0.0.1"],
+                }
+            ],
+            "nssa_lsas": [
+                {
+                    "adv_router": "10.0.0.1",
+                    "prefix": "192.0.2.0/24",
+                    "metric": 10,
+                    "metric_type": "N2",
+                    "area": 0,
+                }
+            ],
+            "te_lsas": [{"adv_router": "10.0.0.1", "link_id": "10.0.0.2", "area": 0}],
+        }
+    }
+    lsdb, _details, _meta = lsdb_from_payload(payload)
+    assert lsdb.router_lsas[0].area == "0.0.0.0"
+    assert lsdb.network_lsas[0].area == "0.0.0.0"
+    assert lsdb.nssa_lsas[0].area == "0.0.0.0"
+    assert lsdb.te_lsas[0].area == "0.0.0.0"
+
+
+def _bad_ingest_payloads() -> list[dict]:
+    base_router = {"router_id": "10.0.0.1", "area": "0.0.0.0", "links": []}
+    return [
+        {"lsdb": {"router_lsas": [base_router], "external_lsas": [{}]}},
+        {
+            "lsdb": {
+                "router_lsas": [base_router],
+                "external_lsas": [
+                    {"adv_router": "10.0.0.1", "prefix": "192.0.2.0/24", "metric": None}
+                ],
+            }
+        },
+        {
+            "lsdb": {
+                "router_lsas": [
+                    {"router_id": "10.0.0.1", "area": "0.0.0.0", "links": "not-a-list"}
+                ]
+            }
+        },
+        {
+            "lsdb": {
+                "router_lsas": [{"router_id": "10.0.0.1", "area": None, "links": []}]
+            }
+        },
+        {
+            "lsdb": {
+                "router_lsas": [base_router],
+                "network_lsas": [
+                    {"address": "10.1.0.1", "dr": "10.0.0.1", "attached": 123}
+                ],
+            }
+        },
+        {
+            "lsdb": {
+                "router_lsas": [base_router],
+                "te_lsas": [
+                    {
+                        "adv_router": "10.0.0.1",
+                        "link_id": "10.0.0.2",
+                        "srlgs": "not-a-list",
+                    }
+                ],
+            }
+        },
+        {
+            "lsdb": {
+                "router_lsas": [base_router],
+                "te_lsas": [
+                    {
+                        "adv_router": "10.0.0.1",
+                        "link_id": "10.0.0.2",
+                        "unreserved_bw_bps": ["bad"],
+                    }
+                ],
+            }
+        },
+        {"lsdb": {"router_lsas": [base_router]}, "details": [{"neighbors": [{}]}]},
+        {
+            "lsdb": {"router_lsas": [base_router]},
+            "details": [{"routes": [{"prefix": "10.0.0.0"}]}],
+        },
+        {
+            "lsdb": {"router_lsas": [base_router]},
+            "details": [
+                {
+                    "routes": [
+                        {
+                            "prefix": "10.0.0.0",
+                            "mask": "255.255.255.0",
+                            "route_type": "Intra-Area",
+                            "next_hops": ["bad"],
+                        }
+                    ]
+                }
+            ],
+        },
+        {
+            "lsdb": {
+                "router_lsas": [
+                    {
+                        "router_id": "10.0.0.1",
+                        "area": "0.0.0.0",
+                        "links": [],
+                        "seq": {"bad": 1},
+                    }
+                ]
+            }
+        },
+    ]
+
+
+def test_lsdb_from_payload_rejects_malformed_items_with_400(tmp_path) -> None:
+    import pytest
+
+    from src.realtime.ingest import lsdb_from_payload
+
+    app = WebApp(tmp_path / "data", tmp_path / "topology.html")
+    for bad in _bad_ingest_payloads():
+        with pytest.raises(ValueError):
+            lsdb_from_payload(bad)
+        resp = app.handle(
+            "POST",
+            "/api/ingest/lsdb",
+            body=json.dumps(bad).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        assert resp.status == 400

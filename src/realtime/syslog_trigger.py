@@ -133,15 +133,17 @@ class SyslogTriggerServer:
         if not self.matcher.matches(text):
             return False
         with self._lock:
-            now = time.monotonic()
-            if (
-                self._last_trigger
-                and (now - self._last_trigger) < self.config.cooldown_seconds
-            ):
+            if self._stop_ev.is_set():
                 return False
             if self._timer is not None:
-                return True  # already debouncing a burst
-            timer = threading.Timer(self.config.debounce_seconds, self._fire)
+                return True  # already debouncing or deferred until cooldown expires
+            now = time.monotonic()
+            delay = self.config.debounce_seconds
+            if self._last_trigger:
+                remaining = self.config.cooldown_seconds - (now - self._last_trigger)
+                if remaining > 0:
+                    delay = max(self.config.debounce_seconds, remaining)
+            timer = threading.Timer(delay, self._fire)
             timer.daemon = True
             self._timer = timer
             timer.start()
@@ -150,11 +152,21 @@ class SyslogTriggerServer:
     def _fire(self) -> None:
         with self._lock:
             self._timer = None
+            if self._stop_ev.is_set():
+                return
             now = time.monotonic()
             if (
                 self._last_trigger
-                and (now - self._last_trigger) < self.config.cooldown_seconds
+                and (
+                    remaining := self.config.cooldown_seconds
+                    - (now - self._last_trigger)
+                )
+                > 0
             ):
+                timer = threading.Timer(remaining, self._fire)
+                timer.daemon = True
+                self._timer = timer
+                timer.start()
                 return
             self._last_trigger = now
         try:
