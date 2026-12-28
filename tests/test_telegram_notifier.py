@@ -362,3 +362,33 @@ def test_telegram_cooldown_persists_across_instances(tmp_path: Path) -> None:
             is True
         )
         assert mock_req.call_count == 1
+
+
+def test_telegram_logs_redact_bot_token_and_proxy_credentials(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    cfg = TelegramConfig(
+        enabled=True,
+        bot_token="987654:SECRET_BOT_TOKEN_XYZ",
+        chat_id="123",
+        proxy="http://alice:SuperSecretPass@proxy.local:8080",
+    )
+    notifier = TelegramNotifier(cfg)
+    errors = [
+        urllib.error.URLError(
+            "Failed connecting via http://alice:SuperSecretPass@proxy.local:8080 "
+            "to https://api.telegram.org/bot987654:SECRET_BOT_TOKEN_XYZ/sendMessage"
+        ),
+        RuntimeError(
+            "InvalidURL https://api.telegram.org/bot987654:SECRET_BOT_TOKEN_XYZ/sendMessage"
+        ),
+    ]
+    with (
+        caplog.at_level("WARNING", logger="ospf_tracker.notifier.telegram"),
+        patch("urllib.request.OpenerDirector.open", side_effect=errors),
+    ):
+        assert notifier.send_alert("Alert A", "Body A", level="critical") is False
+        assert notifier.send_alert("Alert B", "Body B", level="critical") is False
+
+    assert "SECRET_BOT_TOKEN_XYZ" not in caplog.text
+    assert "SuperSecretPass" not in caplog.text

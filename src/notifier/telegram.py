@@ -10,6 +10,7 @@ import json
 import logging
 import mimetypes
 import os
+import re
 import threading
 import time
 import urllib.error
@@ -20,7 +21,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from src.notifier.base import BaseNotifier
+from src.notifier.base import BaseNotifier, sanitize_url
 
 logger = logging.getLogger("ospf_tracker.notifier.telegram")
 
@@ -152,6 +153,30 @@ class TelegramNotifier(BaseNotifier):
         if len(token) <= 8:
             return "***"
         return f"{token[:4]}...{token[-4:]}"
+
+    def _sanitize(self, value: Any) -> str:
+        """Redact bot tokens and proxy credentials from any log or error string."""
+        text = str(value)
+        token = self.config.bot_token
+        if token:
+            text = text.replace(token, "[REDACTED]")
+            quoted = urllib.parse.quote(token, safe="")
+            if quoted != token:
+                text = text.replace(quoted, "[REDACTED]")
+        proxy = self.config.proxy
+        if proxy:
+            text = text.replace(proxy, sanitize_url(proxy))
+            try:
+                parsed = urllib.parse.urlsplit(proxy)
+            except ValueError:
+                parsed = None
+            if parsed and parsed.password:
+                text = text.replace(parsed.password, "[REDACTED]")
+                quoted_pw = urllib.parse.quote(parsed.password, safe="")
+                if quoted_pw != parsed.password:
+                    text = text.replace(quoted_pw, "[REDACTED]")
+        text = re.sub(r"bot\d+:[A-Za-z0-9_-]+", "bot[REDACTED]", text)
+        return sanitize_url(text)
 
     @staticmethod
     def _extract_target(metadata: dict[str, Any] | None) -> str:
@@ -416,18 +441,21 @@ class TelegramNotifier(BaseNotifier):
                     "Telegram API HTTP %d for bot %s: %s",
                     exc.code,
                     masked,
-                    err_body or exc.reason,
+                    self._sanitize(err_body or exc.reason),
                 )
                 return None
             except urllib.error.URLError as exc:
                 logger.warning(
                     "Telegram connection error to bot endpoint %s: %s",
                     endpoint,
-                    exc.reason,
+                    self._sanitize(exc.reason),
                 )
                 return None
             except Exception as exc:  # noqa: BLE001
-                logger.warning("Unexpected error communicating with Telegram: %s", exc)
+                logger.warning(
+                    "Unexpected error communicating with Telegram: %s",
+                    self._sanitize(exc),
+                )
                 return None
         return None
 
@@ -551,7 +579,7 @@ class TelegramNotifier(BaseNotifier):
                 else:
                     logger.warning(
                         "Attachment path '%s' does not exist; falling back to text",
-                        attachment_path,
+                        self._sanitize(attachment_path),
                     )
 
             sent = False
@@ -617,5 +645,7 @@ class TelegramNotifier(BaseNotifier):
             return sent
 
         except Exception as exc:  # noqa: BLE001
-            logger.warning("Failed to dispatch Telegram alert safely: %s", exc)
+            logger.warning(
+                "Failed to dispatch Telegram alert safely: %s", self._sanitize(exc)
+            )
             return False

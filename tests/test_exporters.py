@@ -61,7 +61,9 @@ def test_loki_exporter_posts_valid_streams_json_with_ospfwatcher_labels() -> Non
     mock_resp.status = 204
     mock_resp.__enter__.return_value = mock_resp
 
-    with patch("urllib.request.urlopen", return_value=mock_resp) as mock_open:
+    with patch(
+        "urllib.request.OpenerDirector.open", return_value=mock_resp
+    ) as mock_open:
         ok = exporter.export_events(_sample_events())
         assert ok is True
         req = mock_open.call_args[0][0]
@@ -125,3 +127,61 @@ def test_event_log_exporter_appends_jsonl_without_crashing(tmp_path) -> None:
     assert len(lines) == 2
     assert lines[0]["event_type"] == "link_down"
     assert lines[1]["event_type"] == "network_up"
+
+
+def test_loki_rejects_non_http_and_malformed_urls() -> None:
+    bad_urls = (
+        "file:///etc/passwd",
+        "ftp://loki.local/push",
+        "http:///loki",
+        "https://",
+        "http://loki.local/push\nX-Inject: 1",
+    )
+    with (
+        patch("urllib.request.urlopen", side_effect=AssertionError("must not open")),
+        patch(
+            "urllib.request.OpenerDirector.open",
+            side_effect=AssertionError("must not open"),
+        ),
+    ):
+        for url in bad_urls:
+            exp = LokiExporter(LokiConfig(enabled=True, url=url))
+            assert exp.export_events(_sample_events()) is False, url
+
+
+def test_loki_blocks_http_redirects_and_does_not_leak_tenant_header() -> None:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    sink_hits: list[dict[str, str]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            if self.path == "/push":
+                self.send_response(303)
+                self.send_header("Location", "/sink")
+                self.end_headers()
+                return
+            sink_hits.append(dict(self.headers.items()))
+            self.send_response(204)
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            sink_hits.append(dict(self.headers.items()))
+            self.send_response(204)
+            self.end_headers()
+
+        def log_message(self, format: str, *args) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_port}/push"
+        exp = LokiExporter(LokiConfig(enabled=True, url=url, tenant_id="tenant-secret"))
+        assert exp.export_events(_sample_events()) is False
+        assert sink_hits == []
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)

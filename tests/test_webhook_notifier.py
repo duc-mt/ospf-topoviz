@@ -44,7 +44,7 @@ def test_webhook_slack_payload_format_and_severity_filter() -> None:
     assert "*OSPF Changed*" in payload["blocks"][0]["text"]["text"]
 
     # Info below min_severity="warning" should be filtered out without HTTP request
-    with patch("urllib.request.urlopen") as mock_open:
+    with patch("urllib.request.OpenerDirector.open") as mock_open:
         assert notifier.send_alert("Heartbeat", "In Sync", level="info") is False
         assert not mock_open.called
 
@@ -163,3 +163,69 @@ def test_alerting_master_toggle_false_disables_all_sinks(monkeypatch) -> None:
         assert disp.loki is None
         assert disp.zabbix is None
         assert disp.event_log is None
+
+
+def test_webhook_rejects_non_http_and_malformed_urls() -> None:
+    bad_urls = (
+        "file:///etc/passwd",
+        "ftp://example.test/hook",
+        "http:///nohost",
+        "https://",
+        "http://example.test/ok\r\nX-Evil: 1",
+    )
+    with (
+        patch("urllib.request.urlopen", side_effect=AssertionError("must not open")),
+        patch(
+            "urllib.request.OpenerDirector.open",
+            side_effect=AssertionError("must not open"),
+        ),
+    ):
+        for url in bad_urls:
+            n = WebhookNotifier(WebhookConfig(enabled=True, url=url))
+            assert n.send_alert("T", "M", level="critical") is False, url
+
+
+def test_webhook_blocks_http_redirects_and_does_not_leak_auth_header() -> None:
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    sink_hits: list[dict[str, str]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            if self.path == "/start":
+                self.send_response(302)
+                self.send_header("Location", "/secret-sink")
+                self.end_headers()
+                return
+            sink_hits.append(dict(self.headers.items()))
+            self.send_response(200)
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            sink_hits.append(dict(self.headers.items()))
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, format: str, *args) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_port}/start"
+        n = WebhookNotifier(
+            WebhookConfig(
+                enabled=True,
+                url=url,
+                headers={"Authorization": "Bearer topsecret"},
+            )
+        )
+        assert n.send_alert("T", "M", level="critical") is False
+        assert sink_hits == []
+        assert not any("Authorization" in h for h in sink_hits)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
