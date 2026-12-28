@@ -287,3 +287,106 @@ def test_suspect_unaccepted_run_never_records_events(tmp_path) -> None:
     events, total = engine.history.query_events()
     assert total == 0
     assert events == []
+
+
+def test_process_preserves_more_than_500_events_in_chronological_order(
+    tmp_path,
+) -> None:
+    engine = GraphEngine(
+        data_dir=tmp_path, history=HistoryConfig(enabled=True, max_runs=100)
+    )
+    base = {
+        "metadata": {},
+        "nodes": [
+            {
+                "id": "10.0.0.1",
+                "type": "router",
+                "areas": ["0.0.0.0"],
+                "resolved": True,
+                "prefixes": [],
+            },
+            {
+                "id": "10.0.0.2",
+                "type": "router",
+                "areas": ["0.0.0.0"],
+                "resolved": True,
+                "prefixes": [],
+            },
+        ],
+        "edges": [
+            {
+                "source": "10.0.0.1",
+                "target": "10.0.0.2",
+                "metric": 10,
+                "area": "0.0.0.0",
+                "link_type": "point-to-point",
+            },
+            {
+                "source": "10.0.0.2",
+                "target": "10.0.0.1",
+                "metric": 10,
+                "area": "0.0.0.0",
+                "link_type": "point-to-point",
+            },
+        ],
+    }
+    engine.process(base)
+
+    changed = json.loads(json.dumps(base))
+    changed["edges"][0]["metric"] = 40
+    changed["nodes"][0]["prefixes"] = [
+        {
+            "prefix": f"10.{i // 256 + 1}.{i % 256}.0/24",
+            "metric": 5,
+            "area": "0.0.0.0",
+        }
+        for i in range(520)
+    ]
+    graph, diff = engine.process(changed)
+
+    assert len(engine.last_events) == 521
+    expected = diff_to_events(
+        diff, graph, engine.last_run_id, engine.last_events[0].timestamp
+    )
+    assert [e.event_id for e in engine.last_events] == [e.event_id for e in expected]
+    assert engine.last_events[0].event_type == "link_cost_changed"
+
+
+def test_loki_build_payload_sorts_stream_values_ascending() -> None:
+    from src.notifier.loki import LokiConfig, LokiExporter
+
+    later = TopologyEvent(
+        event_id="ev-2",
+        run_id="r1",
+        timestamp="2026-11-21T10:05:00+00:00",
+        event_type="link_cost_changed",
+        event_name="OSPF_LINK_COST_CHANGED",
+        object_status="changed",
+        severity="warning",
+        object_id="10.0.0.1->10.0.0.2",
+        detected_by="10.0.0.1",
+        area="0.0.0.0",
+        summary="later",
+        details={},
+    )
+    earlier = TopologyEvent(
+        event_id="ev-1",
+        run_id="r1",
+        timestamp="2026-11-21T10:01:00+00:00",
+        event_type="link_cost_changed",
+        event_name="OSPF_LINK_COST_CHANGED",
+        object_status="changed",
+        severity="warning",
+        object_id="10.0.0.1->10.0.0.2",
+        detected_by="10.0.0.1",
+        area="0.0.0.0",
+        summary="earlier",
+        details={},
+    )
+    exporter = LokiExporter(
+        LokiConfig(enabled=True, url="http://127.0.0.1:3100/loki/api/v1/push")
+    )
+    payload = exporter.build_payload([later, earlier])
+    assert len(payload["streams"]) == 1
+    vals = payload["streams"][0]["values"]
+    assert int(vals[0][0]) < int(vals[1][0])

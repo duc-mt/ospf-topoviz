@@ -426,6 +426,7 @@ class HistoryStore:
     def __init__(self, path: str | os.PathLike, max_runs: int = 0) -> None:
         self.path = Path(path)
         self.max_runs = max_runs
+        self.last_recorded_events: list[TopologyEvent] = []
 
     # ------------------------------------------------------------- plumbing
     @contextmanager
@@ -524,6 +525,8 @@ class HistoryStore:
             json.dumps(diff.findings, default=str),
             json.dumps(graph_to_payload(graph), separators=(",", ":"), default=str),
         )
+        self.last_recorded_events = []
+        generated_events: list[TopologyEvent] = []
         try:
             with (
                 self._connect(create=True) as conn,
@@ -577,6 +580,7 @@ class HistoryStore:
             raise GraphEngineError(
                 f"Could not record run {run_id} in {self.path}: {exc}"
             ) from exc
+        self.last_recorded_events = list(generated_events)
         return run_id
 
     # --------------------------------------------------------------- reading
@@ -1430,12 +1434,7 @@ class GraphEngine:
         self._append_changelog(diff, graph)
         self._record_history(graph, diff)
         if self.last_run_id and self.history is not None:
-            raw_events, _ = self.history.query_events(limit=500)
-            self.last_events = [
-                TopologyEvent(**e)
-                for e in raw_events
-                if e["run_id"] == self.last_run_id
-            ]
+            self.last_events = list(self.history.last_recorded_events)
         else:
             self.last_events = diff_to_events(
                 diff,
