@@ -138,3 +138,86 @@ def test_show_bgpls_config_prints_iosxr_frr_eos_junos_snippets(capsys) -> None:
     rendered = render_bgpls_router_configs(local_as=65001, collector_ip="192.0.2.100")
     assert "65001" in rendered
     assert "192.0.2.100" in rendered
+
+
+def test_serve_bgpls_callback_respects_poll_lock_and_dispatches_via_ingest(
+    tmp_path, monkeypatch
+) -> None:
+    import argparse
+    import time
+
+    from src.poller import PollLock
+    from src.vendors.base import KIND_P2P, LinkRecord, RouterLsa
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    out_html = tmp_path / "topology.html"
+    monkeypatch.setattr(main, "DATA_DIR", data_dir)
+    monkeypatch.setattr(main, "OUTPUT_HTML", out_html)
+    monkeypatch.setattr(
+        main,
+        "load_settings",
+        lambda *_a, **_kw: {
+            "realtime": {
+                "bgpls": {
+                    "enabled": True,
+                    "listen_address": "127.0.0.1",
+                    "listen_port": 0,
+                    "settle_seconds": 0.0,
+                }
+            }
+        },
+    )
+
+    captured: dict = {}
+    orig_init = BgpLsCollector.__init__
+
+    def spy_init(self, config, on_lsdb=None):
+        captured["on_lsdb"] = on_lsdb
+        orig_init(self, config, on_lsdb=on_lsdb)
+
+    def fake_run_server(server):
+        captured["server"] = server
+        server.server_close()
+
+    monkeypatch.setattr(BgpLsCollector, "__init__", spy_init)
+    monkeypatch.setattr("src.web.server.run_server", fake_run_server)
+
+    args = argparse.Namespace(
+        config=str(tmp_path / "settings.yaml"),
+        port=0,
+        dry_run=False,
+        trace=None,
+        serve=True,
+        bgpls=True,
+    )
+    assert main.serve(args) == main.EXIT_OK
+    on_lsdb = captured["on_lsdb"]
+    lsdb = Lsdb(
+        router_lsas=[
+            RouterLsa(
+                router_id="10.0.0.1",
+                area="0.0.0.0",
+                links=[LinkRecord(KIND_P2P, "10.0.0.2", 10, link_data="10.12.0.1")],
+            ),
+            RouterLsa(
+                router_id="10.0.0.2",
+                area="0.0.0.0",
+                links=[LinkRecord(KIND_P2P, "10.0.0.1", 10, link_data="10.12.0.2")],
+            ),
+        ]
+    )
+
+    state_file = data_dir / "current_state.json"
+    with PollLock(data_dir / ".poll.lock"):
+        worker = threading.Thread(target=on_lsdb, args=(lsdb,))
+        worker.start()
+        time.sleep(0.25)
+        assert not state_file.exists(), (
+            "BGP-LS callback bypassed PollLock and wrote current_state.json"
+        )
+
+    worker.join(timeout=5.0)
+    assert not worker.is_alive()
+    assert state_file.exists()
+    assert out_html.exists()

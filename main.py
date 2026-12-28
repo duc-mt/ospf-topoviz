@@ -934,14 +934,10 @@ def serve(args: argparse.Namespace, notifier: TelegramNotifier | None = None) ->
         b_cfg = BgplsConfig.from_settings(bgpls_raw)
 
         def _on_bgpls_lsdb(lsdb: Lsdb) -> None:
-            parsed = build_parsed_topology(lsdb, {"device_type": "bgpls"}, [], settings)
-            _g, diff = server.app.engine.process(parsed)
-            if diff.baseline_updated and server.app.engine.last_run_id:
-                server.app.broker.publish(
-                    "topology_updated",
-                    {"run_id": server.app.engine.last_run_id, "source": "bgpls"},
-                    event_id=server.app.engine.last_run_id,
-                )
+            try:
+                server.app.ingest.submit_lsdb(lsdb, [], {"device_type": "bgpls"})
+            except PollBusyError as exc:
+                logger.warning("BGP-LS ingest skipped while poll lock held: %s", exc)
 
         bgpls_collector = BgpLsCollector(b_cfg, on_lsdb=_on_bgpls_lsdb)
         bgpls_collector.start()
