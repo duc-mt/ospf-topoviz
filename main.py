@@ -64,6 +64,7 @@ from src.vendors import supported_device_types
 from src.vendors.base import Lsdb, SourceDetail
 from src.visualizer import TopologyVisualizer, VisualOptions
 from src.report import (
+    render_area_coverage,
     render_diff_table,
     render_neighbor_findings_table,
     render_quality_table,
@@ -71,6 +72,7 @@ from src.report import (
     render_route_findings_table,
     render_seed_table,
     render_summary_banner,
+    render_topology_findings_table,
     render_topology_summary_table,
     render_trace,
 )
@@ -356,6 +358,10 @@ def print_summary(
             print("\n Detailed Topology Changes:")
             print(diff_table)
 
+    area_cov = render_area_coverage(diff)
+    if area_cov:
+        print("\n" + area_cov)
+
     # 5. Cross-checks: neighbour tables and routing tables against the LSDB
     for title, table in (
         (
@@ -364,6 +370,7 @@ def print_summary(
         ),
         ("Neighbor Flap / State Mismatch:", render_neighbor_findings_table(diff)),
         ("Routing Blackhole / Suboptimal Routing:", render_route_findings_table(diff)),
+        ("Topology & Area Findings:", render_topology_findings_table(diff)),
     ):
         if table:
             print(f"\n {title}")
@@ -822,6 +829,13 @@ def _run_pipeline(
                 "status": "ok"
                 if s.ok
                 else ("skipped" if s.status == "SKIPPED" else "failed"),
+                "tags": list(s.tags),
+                "router_id": (
+                    (s.parsed.detail.router_id if s.parsed.detail else None)
+                    or s.parsed.lsdb.router_id
+                )
+                if s.parsed is not None
+                else None,
             }
             for s in result.seeds
         ]
@@ -847,6 +861,7 @@ def _run_pipeline(
         dry_run=args.dry_run,
         partial_sources=partial,
         details=details,
+        seeds=result.seeds if live else (),
     )
 
     trace = None

@@ -997,10 +997,11 @@ def _seed_records(
     for src in graph.graph.get("sources") or []:
         if isinstance(src, dict):
             status = src.get("status")
+            skipped = status == "skipped"
             note(
                 src.get("name"),
                 src.get("router_id"),
-                None if status is None else status == "ok",
+                None if status is None or skipped else status == "ok",
                 src.get("tags") or (),
             )
     for seed in seeds or ():

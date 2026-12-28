@@ -510,6 +510,10 @@ _ROUTE_LABEL = {
     "ECMP_MISSING": "ECMP LOSS",
     "SRLG_SHARED_RISK": "SHARED RISK (SRLG)",
 }
+_TOPOLOGY_LABEL = {
+    "ROUTER_MAX_METRIC": "MAX-METRIC (DRAINED)",
+    "AREA_UNPOLLED": "UNPOLLED AREA",
+}
 
 
 def _clip(text: str, width: int = 78) -> str:
@@ -567,6 +571,16 @@ def render_route_findings_table(diff) -> str | None:
     """Routing Blackhole / Suboptimal Routing: where the routing table departs from what the LSDB predicts."""
     findings = [f for f in getattr(diff, "findings", []) if f["category"] == "route"]
     return _findings_table(findings, _ROUTE_LABEL, "PREFIX") if findings else None
+
+
+def render_topology_findings_table(diff) -> str | None:
+    """Topology & area findings: RFC 6987 max-metric drained routers and unpolled OSPF areas."""
+    findings = [
+        f
+        for f in getattr(diff, "findings", [])
+        if f.get("category") in ("topology", "area")
+    ]
+    return _findings_table(findings, _TOPOLOGY_LABEL, "SUBJECT") if findings else None
 
 
 def render_rib_check_table(diff) -> str | None:

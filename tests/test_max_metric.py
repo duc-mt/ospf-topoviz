@@ -183,3 +183,46 @@ def test_correlation_emits_router_max_metric_info_finding(tmp_path) -> None:
     assert s_nodes["10.0.0.1"]["max_metric"] is True
     assert s_nodes["10.0.0.1"]["max_metric_areas"] == ["0.0.0.0"]
     assert "MAX-METRIC" in s_nodes["10.0.0.1"]["sub"]
+
+
+def test_render_topology_findings_table_and_print_summary_include_max_metric(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    import main
+    from src.poller import RawLSDB
+    from src.report import render_topology_findings_table
+
+    monkeypatch.setenv("NO_COLOR", "1")
+    lsdb = Lsdb(
+        router_lsas=[
+            RouterLsa(
+                router_id="10.0.0.1",
+                area="0.0.0.0",
+                links=[
+                    LinkRecord(KIND_P2P, "10.0.0.2", 65535, "10.12.0.1"),
+                ],
+            ),
+            RouterLsa(
+                router_id="10.0.0.2",
+                area="0.0.0.0",
+                links=[
+                    LinkRecord(KIND_P2P, "10.0.0.1", 10, "10.12.0.2"),
+                ],
+            ),
+        ]
+    )
+    parsed = OSPFParser.build_topology(lsdb)
+    graph, diff = GraphEngine(data_dir=tmp_path).process(parsed, dry_run=True)
+
+    table = render_topology_findings_table(diff)
+    assert table is not None
+    assert "MAX-METRIC (DRAINED)" in table
+    assert "10.0.0.1" in table
+
+    raw = RawLSDB(
+        router="", network="", source="test", collected_at="2026-12-28T00:00:00Z"
+    )
+    main.print_summary(raw, graph, diff)
+    out = capsys.readouterr().out
+    assert "MAX-METRIC (DRAINED)" in out
+    assert "10.0.0.1" in out

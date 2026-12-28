@@ -418,3 +418,85 @@ def test_rendered_page_has_the_simulation_engine_and_a_filled_scene(
     assert "/*__SCENE__*/" not in page
     for marker in ("SIM-ENGINE:BEGIN", "SIM-ENGINE:END", 'id="b-sim"', 'id="sim-bar"'):
         assert marker in page
+
+
+def test_skipped_source_in_graph_metadata_is_not_marked_failed():
+    g = build(
+        [router("10.0.0.1", A0)],
+        [],
+        sources=[{"name": "9.9.9.9", "status": "skipped", "tags": ["Area5"]}],
+    )
+    cov = audit_area_coverage(g)
+    assert [m.area for m in cov.missing] == ["0.0.0.5"]
+    assert "could not be polled" not in " ".join(cov.missing[0].evidence)
+
+
+def test_cli_pipeline_wires_seeds_tags_router_id_and_prints_area_coverage(
+    tmp_path, monkeypatch, capsys
+):
+    import main
+    from src.poller import STATUS_FAILED, STATUS_OK, PollResult, RawLSDB, SeedResult
+    from src.vendors.base import KIND_P2P, LinkRecord, Lsdb, RouterLsa
+
+    monkeypatch.setenv("NO_COLOR", "1")
+    cfg = tmp_path / "settings.yaml"
+    cfg.write_text("device:\n  host: 10.0.0.1\n  device_type: cisco_ios\n")
+    monkeypatch.setattr(main, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(main, "OUTPUT_IMAGE", tmp_path / "out.png")
+    monkeypatch.setattr(main, "OUTPUT_HTML", tmp_path / "out.html")
+
+    lsdb = Lsdb(
+        router_lsas=[
+            RouterLsa(
+                router_id="10.0.0.1",
+                area=A0,
+                links=[LinkRecord(KIND_P2P, "10.0.0.2", 10, "10.1.2.1")],
+            ),
+            RouterLsa(
+                router_id="10.0.0.2",
+                area=A0,
+                links=[LinkRecord(KIND_P2P, "10.0.0.1", 10, "10.1.2.2")],
+            ),
+        ],
+        router_id="10.0.0.1",
+    )
+    ok_seed = SeedResult(
+        name="r1",
+        host="10.0.0.1",
+        device_type="cisco_ios",
+        tags=("Area0",),
+        status=STATUS_OK,
+        raw=RawLSDB(
+            router="",
+            network="",
+            source="10.0.0.1",
+            collected_at="2026-12-28T00:00:00Z",
+        ),
+        parsed=main.SeedIngest(lsdb=lsdb, detail=None),
+    )
+    failed_seed = SeedResult(
+        name="r2",
+        host="10.0.0.20",
+        device_type="cisco_ios",
+        tags=("Area2",),
+        status=STATUS_FAILED,
+        error="timeout",
+    )
+
+    class _FakePoller:
+        mode = "merge"
+        require_all = False
+        pollers = []
+
+        def poll(self):
+            return PollResult(mode="merge", seeds=[ok_seed, failed_seed])
+
+    monkeypatch.setattr(main, "build_poller", lambda *a, **k: _FakePoller())
+    args = main.parse_args(["--config", str(cfg), "--dry-run", "--accept-changes"])
+    exit_code, _ = main._run_pipeline(args)
+    assert exit_code == main.EXIT_OK
+    out = capsys.readouterr().out
+    assert "[WARN] INCOMPLETE AREA COVERAGE:" in out
+    assert "Area 0.0.0.2: MISSING SEED!" in out
+    assert "UNPOLLED AREA" in out
+    assert "polled via seed 10.0.0.1" in out
