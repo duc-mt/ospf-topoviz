@@ -19,6 +19,7 @@ from src.vendors.base import (
     KIND_P2P,
     KIND_STUB,
     KIND_TRANSIT,
+    KIND_VIRTUAL,
     LinkRecord,
     Lsdb,
     NeighborRecord,
@@ -449,3 +450,59 @@ def test_apply_details_distinguishes_transit_neighbor_from_p2p_link_by_subnet():
     assert edges[("10.0.0.1", "10.0.0.2")]["nbr_state"] == "Full"
     assert edges[("10.0.0.1", "net-192.168.1.1")]["interface"] == "eth1"
     assert edges[("10.0.0.1", "net-192.168.1.1")]["nbr_state"] == "ExStart"
+
+
+def test_parallel_links_preserve_area_and_link_type_across_areas():
+    lsdb = Lsdb(
+        router_lsas=[
+            RouterLsa(
+                router_id="10.0.0.1",
+                area="0.0.0.0",
+                links=[
+                    LinkRecord(
+                        kind=KIND_P2P,
+                        link_id="10.0.0.2",
+                        link_data="10.0.12.1",
+                        metric=10,
+                    )
+                ],
+            ),
+            RouterLsa(
+                router_id="10.0.0.1",
+                area="0.0.0.1",
+                links=[
+                    LinkRecord(
+                        kind=KIND_P2P,
+                        link_id="10.0.0.2",
+                        link_data="10.1.12.1",
+                        metric=20,
+                    )
+                ],
+            ),
+            RouterLsa(
+                router_id="10.0.0.1",
+                area="0.0.0.2",
+                links=[
+                    LinkRecord(
+                        kind=KIND_VIRTUAL,
+                        link_id="10.0.0.2",
+                        link_data=None,
+                        metric=30,
+                    )
+                ],
+            ),
+        ]
+    )
+    edge = next(
+        e
+        for e in _parser()._build(lsdb)["edges"]
+        if (e["source"], e["target"]) == ("10.0.0.1", "10.0.0.2")
+    )
+    assert edge["area"] == "0.0.0.0"
+    assert edge["metric"] == 10
+    parallels = {p["area"]: p for p in edge["parallel_links"]}
+    assert parallels["0.0.0.1"]["metric"] == 20
+    assert parallels["0.0.0.1"]["link_type"] == "point-to-point"
+    assert parallels["0.0.0.1"]["interface_address"] == "10.1.12.1"
+    assert parallels["0.0.0.2"]["metric"] == 30
+    assert parallels["0.0.0.2"]["link_type"] == "virtual-link"

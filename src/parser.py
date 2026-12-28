@@ -531,16 +531,29 @@ class OSPFParser(BaseParser):
             }
             parallels = edge.get("parallel_links") or ()
             if lsa.local_ip and parallels:
-                if edge.get("interface_address") == lsa.local_ip:
+                if edge.get("interface_address") == lsa.local_ip and (
+                    edge.get("area") in (None, lsa.area)
+                ):
                     edge["te"] = te_payload
                 else:
                     matched_parallel = False
+                    fallback_parallel = None
                     for p in parallels:
                         if p.get("interface_address") == lsa.local_ip:
-                            p["te"] = te_payload
-                            matched_parallel = True
-                            break
-                    if not matched_parallel and "te" not in edge:
+                            p_area = p.get("area")
+                            if p_area == lsa.area:
+                                p["te"] = te_payload
+                                matched_parallel = True
+                                break
+                            if p_area is None and fallback_parallel is None:
+                                fallback_parallel = p
+                    if not matched_parallel and fallback_parallel is not None:
+                        fallback_parallel["te"] = te_payload
+                        matched_parallel = True
+                    if not matched_parallel and (
+                        edge.get("interface_address") == lsa.local_ip
+                        or "te" not in edge
+                    ):
                         edge["te"] = te_payload
             else:
                 edge["te"] = te_payload
@@ -885,24 +898,41 @@ class OSPFParser(BaseParser):
     def _note_parallel(kept: dict, other: dict) -> None:
         """Remember ``other`` as one more link in parallel with ``kept`` (the one that is drawn).
 
-        Only a link with a *different* interface address counts: the same link seen twice (an LSA
-        read twice, or the same neighbour in two areas) must not inflate the count, and a link
-        with no address cannot be told apart from the one kept. The extra links are listed under
-        ``parallel_links`` so a drawing can show ``[2x]`` and break it down.
+        Only a link with a distinct ``(area, interface_address)`` counts: the same link seen twice
+        (an LSA read twice) must not inflate the count, and a same-area link with no address cannot
+        be told apart from the one kept. Distinct-area links are kept even when unnumbered. The
+        extra links are listed under ``parallel_links`` so a drawing can show ``[2x]`` and break it
+        down.
         """
-        seen = {kept.get("interface_address")}
+        seen: set[tuple[str | None, str | None]] = {
+            (kept.get("area"), kept.get("interface_address"))
+        }
         seen.update(
-            item.get("interface_address") for item in kept.get("parallel_links") or ()
+            (item.get("area") or kept.get("area"), item.get("interface_address"))
+            for item in kept.get("parallel_links") or ()
         )
-        seen.discard(None)
-        entry = {"metric": other["metric"]}
+        entry: dict[str, Any] = {
+            "metric": other["metric"],
+            "area": other.get("area"),
+            "link_type": other.get("link_type"),
+        }
         if other.get("interface_address"):
             entry["interface_address"] = other["interface_address"]
         for item in [entry, *(other.pop("parallel_links", None) or ())]:
+            item_area = item.get("area") or other.get("area")
+            item = {
+                **item,
+                "area": item_area,
+                "link_type": item.get("link_type") or other.get("link_type"),
+            }
             address = item.get("interface_address")
-            if not address or not kept.get("interface_address") or address in seen:
+            key = (item_area, address)
+            same_area = item_area == kept.get("area")
+            if (same_area and (not address or not kept.get("interface_address"))) or (
+                key in seen
+            ):
                 continue
-            seen.add(address)
+            seen.add(key)
             kept.setdefault("parallel_links", []).append(item)
 
     @staticmethod

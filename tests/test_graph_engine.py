@@ -275,3 +275,156 @@ def test_unreachable_seed_does_not_change_a_normal_run(tmp_path):
     engine.process(topology())
     _graph, diff = engine.process(topology())
     assert diff.baseline_updated and not diff.suspect_reasons
+
+
+# ----------------------------------------------------------- Phase 3: H8
+def test_filter_graph_by_area_promotes_parallel_link_in_target_area():
+    from src.graph_engine import filter_graph_by_area
+
+    engine = GraphEngine.__new__(GraphEngine)
+    g = engine.build_graph(
+        {
+            "metadata": {"areas": ["0.0.0.0", "0.0.0.1"]},
+            "nodes": [
+                {"id": "10.0.0.1", "type": "router", "areas": ["0.0.0.0", "0.0.0.1"]},
+                {"id": "10.0.0.2", "type": "router", "areas": ["0.0.0.0", "0.0.0.1"]},
+            ],
+            "edges": [
+                {
+                    "source": "10.0.0.1",
+                    "target": "10.0.0.2",
+                    "metric": 10,
+                    "link_type": "point-to-point",
+                    "area": "0.0.0.0",
+                    "interface_address": "10.0.12.1",
+                    "parallel_links": [
+                        {
+                            "metric": 20,
+                            "link_type": "point-to-point",
+                            "area": "0.0.0.1",
+                            "interface_address": "10.1.12.1",
+                        }
+                    ],
+                },
+                {
+                    "source": "10.0.0.2",
+                    "target": "10.0.0.1",
+                    "metric": 10,
+                    "link_type": "point-to-point",
+                    "area": "0.0.0.0",
+                    "interface_address": "10.0.12.2",
+                    "parallel_links": [
+                        {
+                            "metric": 20,
+                            "link_type": "point-to-point",
+                            "area": "0.0.0.1",
+                            "interface_address": "10.1.12.2",
+                        }
+                    ],
+                },
+            ],
+        }
+    )
+    a1 = filter_graph_by_area(g, "0.0.0.1")
+    assert a1.has_edge("10.0.0.1", "10.0.0.2")
+    assert a1.edges["10.0.0.1", "10.0.0.2"]["area"] == "0.0.0.1"
+    assert a1.edges["10.0.0.1", "10.0.0.2"]["metric"] == 20
+    assert "parallel_links" not in a1.edges["10.0.0.1", "10.0.0.2"]
+
+    a0 = filter_graph_by_area(g, "0.0.0.0")
+    assert a0.has_edge("10.0.0.1", "10.0.0.2")
+    assert a0.edges["10.0.0.1", "10.0.0.2"]["area"] == "0.0.0.0"
+    assert a0.edges["10.0.0.1", "10.0.0.2"]["metric"] == 10
+    assert "parallel_links" not in a0.edges["10.0.0.1", "10.0.0.2"]
+
+
+def test_compare_and_diff_te_detect_parallel_link_add_remove_metric_and_te_changes():
+    engine = GraphEngine.__new__(GraphEngine)
+
+    def make_graph(parallels):
+        return engine.build_graph(
+            {
+                "metadata": {"areas": ["0.0.0.0"]},
+                "nodes": [
+                    {"id": "10.0.0.1", "type": "router", "areas": ["0.0.0.0"]},
+                    {"id": "10.0.0.2", "type": "router", "areas": ["0.0.0.0"]},
+                ],
+                "edges": [
+                    {
+                        "source": "10.0.0.1",
+                        "target": "10.0.0.2",
+                        "metric": 10,
+                        "link_type": "point-to-point",
+                        "area": "0.0.0.0",
+                        "interface_address": "10.12.1.1",
+                        "te": {"te_metric": 10, "srlgs": [1], "local_ip": "10.12.1.1"},
+                        "parallel_links": parallels,
+                    }
+                ],
+            }
+        )
+
+    old = make_graph(
+        [
+            {
+                "metric": 20,
+                "link_type": "point-to-point",
+                "area": "0.0.0.0",
+                "interface_address": "10.12.2.1",
+                "te": {"te_metric": 20, "srlgs": [2], "local_ip": "10.12.2.1"},
+            }
+        ]
+    )
+    added = make_graph(
+        [
+            {
+                "metric": 20,
+                "link_type": "point-to-point",
+                "area": "0.0.0.0",
+                "interface_address": "10.12.2.1",
+                "te": {"te_metric": 20, "srlgs": [2], "local_ip": "10.12.2.1"},
+            },
+            {
+                "metric": 30,
+                "link_type": "point-to-point",
+                "area": "0.0.0.0",
+                "interface_address": "10.12.3.1",
+            },
+        ]
+    )
+    d_add = engine.compare(old, added)
+    assert any(
+        e.get("interface_address") == "10.12.3.1" and e["metric"] == 30
+        for e in d_add.added_edges
+    )
+
+    removed = make_graph([])
+    d_rem = engine.compare(old, removed)
+    assert any(
+        e.get("interface_address") == "10.12.2.1" and e["metric"] == 20
+        for e in d_rem.removed_edges
+    )
+
+    changed = make_graph(
+        [
+            {
+                "metric": 50,
+                "link_type": "point-to-point",
+                "area": "0.0.0.0",
+                "interface_address": "10.12.2.1",
+                "te": {"te_metric": 20, "srlgs": [2, 99], "local_ip": "10.12.2.1"},
+            }
+        ]
+    )
+    d_chg = engine.compare(old, changed)
+    assert any(
+        m.get("interface_address") == "10.12.2.1"
+        and m["old_metric"] == 20
+        and m["new_metric"] == 50
+        for m in d_chg.changed_metrics
+    )
+    assert any(
+        t.get("local_ip") == "10.12.2.1"
+        and t["changes"]["srlgs"] == {"old": [2], "new": [2, 99]}
+        for t in d_chg.changed_te
+    )
