@@ -234,6 +234,7 @@ def cli(monkeypatch, tmp_path):
         "routes": sample("routes.txt"),
     }
     monkeypatch.setattr(main, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(main, "OUTPUT_HTML", tmp_path / "topology.html")
     monkeypatch.setattr("src.poller.ConnectHandler", FakeNetwork({HOST: outputs}))
     seen = []
     real = TopologyVisualizer.render
@@ -268,7 +269,7 @@ def cli(monkeypatch, tmp_path):
         if visualization is not None:
             settings["visualization"] = visualization
         config.write_text(yaml.safe_dump(settings))
-        return main.main(["--config", str(config), "--dry-run", *args])
+        return main.main(["--config", str(config), *args])
 
     run.seen = seen
     return run

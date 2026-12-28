@@ -620,3 +620,94 @@ def test_build_telegram_notifier_respects_master_toggle_and_does_not_mutate_sett
     }
     cli.build_telegram_notifier(settings2)
     assert settings2["alerting"]["telegram"] == {}
+
+
+def test_dry_run_without_output_does_not_overwrite_live_html_or_image(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = tmp_path / "settings.yaml"
+    cfg.write_text("alerting:\n  enabled: false\n", encoding="utf-8")
+    live_html = tmp_path / "live.html"
+    live_img = tmp_path / "live.png"
+    live_html.write_text("LIVE HTML", encoding="utf-8")
+    live_img.write_bytes(b"LIVE PNG")
+    monkeypatch.setattr(cli, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(cli, "OUTPUT_HTML", live_html)
+    monkeypatch.setattr(cli, "OUTPUT_IMAGE", live_img)
+
+    rc = cli.run(
+        cli.parse_args(["--config", str(cfg), "--replay", "samples/vyos", "--dry-run"])
+    )
+    assert rc == cli.EXIT_OK
+    assert live_html.read_text(encoding="utf-8") == "LIVE HTML"
+    assert live_img.read_bytes() == b"LIVE PNG"
+
+
+def test_dry_run_with_explicit_png_output_does_not_overwrite_live_html(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = tmp_path / "settings.yaml"
+    cfg.write_text("alerting:\n  enabled: false\n", encoding="utf-8")
+    live_html = tmp_path / "live.html"
+    preview_png = tmp_path / "preview.png"
+    live_html.write_text("LIVE HTML", encoding="utf-8")
+    monkeypatch.setattr(cli, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(cli, "OUTPUT_HTML", live_html)
+
+    real_render = cli.TopologyVisualizer.render
+
+    def fake_render(self, graph, diff, highlight=None, **kw):
+        if self.interactive:
+            return real_render(self, graph, diff, highlight, **kw)
+        self.output_path.write_bytes(b"PREVIEW PNG")
+        return self.output_path
+
+    monkeypatch.setattr(cli.TopologyVisualizer, "render", fake_render)
+
+    rc = cli.run(
+        cli.parse_args(
+            [
+                "--config",
+                str(cfg),
+                "--replay",
+                "samples/vyos",
+                "--dry-run",
+                "--output",
+                str(preview_png),
+            ]
+        )
+    )
+    assert rc == cli.EXIT_OK
+    assert preview_png.read_bytes() == b"PREVIEW PNG"
+    assert live_html.read_text(encoding="utf-8") == "LIVE HTML"
+
+
+def test_dry_run_with_explicit_html_output_writes_only_explicit_path(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = tmp_path / "settings.yaml"
+    cfg.write_text("alerting:\n  enabled: false\n", encoding="utf-8")
+    live_html = tmp_path / "live.html"
+    preview_html = tmp_path / "preview.html"
+    live_html.write_text("LIVE HTML", encoding="utf-8")
+    monkeypatch.setattr(cli, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(cli, "OUTPUT_HTML", live_html)
+
+    rc = cli.run(
+        cli.parse_args(
+            [
+                "--config",
+                str(cfg),
+                "--replay",
+                "samples/vyos",
+                "--dry-run",
+                "--output",
+                str(preview_html),
+            ]
+        )
+    )
+    assert rc == cli.EXIT_OK
+    assert preview_html.is_file() and "<!DOCTYPE html>" in preview_html.read_text(
+        encoding="utf-8"
+    )
+    assert live_html.read_text(encoding="utf-8") == "LIVE HTML"

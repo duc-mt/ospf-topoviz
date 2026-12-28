@@ -189,9 +189,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument(
         "--output",
         type=Path,
-        default=OUTPUT_IMAGE,
+        default=None,
         metavar="PATH",
-        help="diagram output path; file extension sets the format (png, svg, pdf, ...) (default: %(default)s)",
+        help=f"diagram output path; file extension sets the format (png, svg, pdf, ...) (default: {OUTPUT_IMAGE})",
     )
     ap.add_argument(
         "--layout",
@@ -749,8 +749,10 @@ def _run_pipeline(
     options = VisualOptions.from_settings(settings.get("visualization"))
     if args.theme:
         options = replace(options, theme=args.theme, theme_explicit=True)
+    explicit_output = args.output is not None
+    output_path = args.output if explicit_output else OUTPUT_IMAGE
     visualizer = TopologyVisualizer(
-        output_path=args.output, layout=args.layout, options=options
+        output_path=output_path, layout=args.layout, options=options
     )
 
     result = poller.poll()  # 1. Poll (+ parse each seed's output)
@@ -851,19 +853,25 @@ def _run_pipeline(
             f"network(s) of {graph.number_of_nodes()} nodes; links into other areas are not drawn)"
         )
     visualizer.scope = scope
-    if visualizer.interactive:
-        image = visualizer.render(view_graph, view_diff, trace=trace)
+    image = None
+    if args.dry_run and not explicit_output:
+        print("\n Diagram   : skipped (--dry-run; pass --output PATH to render)")
     else:
-        image = (
-            visualizer.render(view_graph, view_diff, highlight=trace.edges)
-            if trace
-            else visualizer.render(view_graph, view_diff)
-        )
-    print(f"\n Diagram   : {image}")
-    if not visualizer.interactive:
-        page = TopologyVisualizer(output_path=OUTPUT_HTML, options=visualizer.options)
-        page.scope = scope
-        print(f" Explorer  : {page.render(graph, diff, trace=trace)}")
+        if visualizer.interactive:
+            image = visualizer.render(view_graph, view_diff, trace=trace)
+        else:
+            image = (
+                visualizer.render(view_graph, view_diff, highlight=trace.edges)
+                if trace
+                else visualizer.render(view_graph, view_diff)
+            )
+        print(f"\n Diagram   : {image}")
+        if not visualizer.interactive and not args.dry_run:
+            page = TopologyVisualizer(
+                output_path=OUTPUT_HTML, options=visualizer.options
+            )
+            page.scope = scope
+            print(f" Explorer  : {page.render(graph, diff, trace=trace)}")
     print()
 
     # 5. Dispatch alerts and event exporters if configured (never on --dry-run)
