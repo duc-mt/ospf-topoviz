@@ -29,6 +29,7 @@ from src.vendors.base import (
     ParserError,
     RouterLsa,
     TeLinkLsa,
+    dotted_area,
     link_kind,
     normalize_state,
     parse_dead_time,
@@ -271,7 +272,7 @@ class GenieCiscoAdapter(LsdbAdapter):
                         types = (area_data.get("database") or {}).get("lsa_types") or {}
                         block = types.get(lsa_type) or types.get(str(lsa_type)) or {}
                         for lsa in (block.get("lsas") or {}).values():
-                            yield str(area), lsa
+                            yield dotted_area(str(area)), lsa
 
     def _instances(self, parsed: dict) -> list[str]:
         found: set[str] = set()

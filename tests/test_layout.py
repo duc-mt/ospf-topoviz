@@ -394,3 +394,18 @@ def test_a_few_hundred_nodes_lay_out_quickly_and_without_overlaps():
         overlap(layout, a, b) for i, a in enumerate(ids) for b in ids[i + 1 :]
     )
     assert len(layout.areas) == 6
+
+
+def test_compute_layout_recognizes_integer_zero_as_backbone():
+    nodes = {
+        "r0": NodeSpec("router", ("0",)),
+        "abr": NodeSpec("router", ("0", "0.0.0.1")),
+        "r1": NodeSpec("router", ("0.0.0.1",)),
+        "r2": NodeSpec("router", ("0.0.0.1",)),
+        "r3": NodeSpec("router", ("0.0.0.1",)),
+    }
+    links = [("r0", "abr"), ("abr", "r1"), ("r1", "r2"), ("r2", "r3")]
+    layout = compute_layout(nodes, links)
+    by_id = {box.id: box for box in layout.areas}
+    assert by_id["0"].backbone is True
+    assert by_id["0.0.0.1"].backbone is False

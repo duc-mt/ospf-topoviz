@@ -197,7 +197,7 @@ class CiscoStyleTextAdapter(LsdbAdapter):
                 lsdb.router_lsas.append(
                     RouterLsa(
                         router_id=lsa.adv or lsa.lsa_id,
-                        area=lsa.area,
+                        area=dotted_area(lsa.area),
                         links=lsa.links,
                         seq=lsa.seq,
                         age=lsa.age,
@@ -213,7 +213,7 @@ class CiscoStyleTextAdapter(LsdbAdapter):
                     NetworkLsa(
                         address=lsa.lsa_id,
                         dr=lsa.adv,
-                        area=lsa.area,
+                        area=dotted_area(lsa.area),
                         mask=dotted_mask(lsa.mask),
                         attached=lsa.attached,
                         seq=lsa.seq,

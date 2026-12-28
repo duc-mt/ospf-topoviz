@@ -25,6 +25,7 @@ from src.vendors.base import (
     NeighborRecord,
     NetworkLsa,
     RouterLsa,
+    dotted_area,
     dotted_mask,
     link_kind,
     normalize_state,
@@ -93,7 +94,7 @@ class HuaweiAdapter(LsdbAdapter):
                 lsdb.router_lsas.append(
                     RouterLsa(
                         router_id=lsa.adv or lsa.lsa_id,
-                        area=lsa.area,
+                        area=dotted_area(lsa.area),
                         links=lsa.links,
                         seq=lsa.seq,
                         age=lsa.age,
@@ -107,7 +108,7 @@ class HuaweiAdapter(LsdbAdapter):
                     NetworkLsa(
                         address=lsa.lsa_id,
                         dr=lsa.adv,
-                        area=lsa.area,
+                        area=dotted_area(lsa.area),
                         mask=dotted_mask(lsa.mask),
                         attached=lsa.attached,
                         seq=lsa.seq,
@@ -134,7 +135,7 @@ class HuaweiAdapter(LsdbAdapter):
                         state=state,
                         role=role,
                         interface=interface,
-                        area=area,
+                        area=dotted_area(area),
                     )
                 )
         return records

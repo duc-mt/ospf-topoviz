@@ -134,7 +134,9 @@ class GenieJunosAdapter(LsdbAdapter):
                 raise ParserError(
                     f"Genie failed to parse a Junos {name} LSDB block: {exc!r}"
                 ) from exc
-            area = str((info.get("ospf-area-header") or {}).get("ospf-area", "unknown"))
+            area = dotted_area(
+                str((info.get("ospf-area-header") or {}).get("ospf-area", "unknown"))
+            )
             result.append((area, as_list(info.get("ospf-database"))))
         return result
 
@@ -169,7 +171,9 @@ class GenieJunosAdapter(LsdbAdapter):
                     role=role,
                     interface=nbr.get("interface-name"),
                     address=address,
-                    area=nbr.get("ospf-area"),
+                    area=dotted_area(str(nbr["ospf-area"]))
+                    if nbr.get("ospf-area") is not None
+                    else None,
                     priority=int(priority) if str(priority or "").isdigit() else None,
                     dead_time=parse_dead_time(nbr.get("activity-timer")),
                 )
