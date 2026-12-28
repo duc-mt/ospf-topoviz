@@ -940,14 +940,24 @@ class GraphEngine:
         return path
 
     def rotate_state(self) -> bool:
-        """Move current_state.json to previous_state.json. Returns True if a move happened."""
+        """Atomically copy a valid current_state.json to previous_state.json without removing current."""
         if not self.current_path.exists():
             return False
         try:
-            os.replace(self.current_path, self.previous_path)
+            raw = self.current_path.read_text(encoding="utf-8")
+            graph_from_payload(json.loads(raw))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            logger.warning(
+                "Skipping state rotation because %s is unreadable or invalid (%s)",
+                self.current_path,
+                exc,
+            )
+            return False
+        try:
+            atomic_write_text(self.previous_path, raw)
         except OSError as exc:
             raise GraphEngineError(
-                f"Could not move {self.current_path} to {self.previous_path}: {exc}"
+                f"Could not copy {self.current_path} to {self.previous_path}: {exc}"
             ) from exc
         return True
 

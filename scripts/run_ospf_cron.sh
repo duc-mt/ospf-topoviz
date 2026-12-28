@@ -16,7 +16,9 @@ set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-LOCK_FILE="/tmp/ospf-topoviz.lock"
+DATA_DIR="${ROOT_DIR}/data"
+mkdir -p "${DATA_DIR}"
+LOCK_FILE="${DATA_DIR}/.cron.lock"
 ENV_FILE="${ROOT_DIR}/.env"
 VENV_PYTHON="${ROOT_DIR}/.venv/bin/python"
 
@@ -46,13 +48,13 @@ if ! flock -n 200; then
     exit 0
 fi
 
-# Ensure lock is held and released upon exit
+# Ensure lock is held and released once upon exit
 cleanup() {
-    local exit_code=$?
-    flock -u 200 || true
-    exit "${exit_code}"
+    flock -u 200 2>/dev/null || true
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 cd "${ROOT_DIR}"
 echo "[START] [$(date '+%Y-%m-%d %H:%M:%S')] Starting automated OSPF topology discovery..."

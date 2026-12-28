@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import tempfile
 from pathlib import Path
 
 __version__ = "1.0.0"
@@ -50,23 +51,41 @@ def node_sort_key(node_id: str) -> tuple:
 
 
 def atomic_write_text(
-    path: str | os.PathLike, text: str, encoding: str = "utf-8"
+    path: str | os.PathLike,
+    text: str,
+    encoding: str = "utf-8",
+    *,
+    mode: int | None = None,
 ) -> Path:
     """Write ``text`` to ``path`` so a reader never sees a half-written file.
 
-    The text goes to ``<path>.tmp`` first and is then moved over ``path`` with ``os.replace`` (atomic on the
-    same filesystem). The parent directory is created if needed; a failed write leaves no ``.tmp`` behind.
+    The text goes to a unique temporary file in the same directory first and is then
+    moved over ``path`` with ``os.replace`` (atomic on the same filesystem). The parent
+    directory is created if needed; a failed write leaves no temp file behind.
 
     Raises:
         OSError: If the file cannot be written or moved.
     """
     path = Path(path)
-    tmp = path.with_name(path.name + ".tmp")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(text, encoding=encoding)
-        os.replace(tmp, path)
-    except OSError:
-        tmp.unlink(missing_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding=encoding,
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(text)
+            handle.flush()
+        if mode is not None:
+            os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
         raise
     return path

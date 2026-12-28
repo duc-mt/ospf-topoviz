@@ -309,3 +309,39 @@ def test_the_state_file_is_written_atomically(tmp_path, monkeypatch):
     with pytest.raises(GraphEngineError, match="Could not write state file"):
         engine.save_graph(deepcopy(graph))
     assert engine.current_path.read_text(encoding="utf-8") == before
+
+
+def test_atomic_write_text_uses_unique_temp_files_across_concurrent_writers(
+    tmp_path,
+) -> None:
+    import threading
+
+    target = tmp_path / "state.json"
+    errors: list[BaseException] = []
+    valid: set[str] = set()
+    lock = threading.Lock()
+
+    def writer(tid: int) -> None:
+        try:
+            for i in range(25):
+                payload = f"payload-{tid}-{i}"
+                with lock:
+                    valid.add(payload)
+                atomic_write_text(target, payload)
+        except OSError as exc:
+            with lock:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=writer, args=(tid,)) for tid in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert errors == []
+    assert target.read_text(encoding="utf-8") in valid
+    assert [p.name for p in target.parent.iterdir()] == ["state.json"]
+
+    secret = tmp_path / "secret.txt"
+    atomic_write_text(secret, "token", mode=0o600)
+    assert (secret.stat().st_mode & 0o777) == 0o600

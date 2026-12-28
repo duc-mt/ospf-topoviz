@@ -168,7 +168,8 @@ def test_guard_can_be_disabled(tmp_path):
 def test_recovers_from_crash_between_rotation_and_write(tmp_path):
     engine = GraphEngine(tmp_path)
     engine.process(topology())
-    engine.rotate_state()  # simulate dying right after the move: current is gone, previous holds the baseline
+    engine.rotate_state()
+    engine.current_path.unlink()  # simulate missing current while previous holds the baseline
     assert not engine.current_path.exists()
     _, diff = engine.process(topology())
     assert diff.baseline_available and not diff.has_changes
@@ -428,3 +429,26 @@ def test_compare_and_diff_te_detect_parallel_link_add_remove_metric_and_te_chang
         and t["changes"]["srlgs"] == {"old": [2], "new": [2, 99]}
         for t in d_chg.changed_te
     )
+
+
+def test_rotate_state_keeps_current_file_intact_and_copies_to_previous(tmp_path):
+    engine = GraphEngine(tmp_path)
+    engine.process(topology())
+    before = engine.current_path.read_text(encoding="utf-8")
+
+    assert engine.rotate_state() is True
+    assert engine.current_path.exists()
+    assert engine.previous_path.exists()
+    assert engine.current_path.read_text(encoding="utf-8") == before
+    assert engine.previous_path.read_text(encoding="utf-8") == before
+
+
+def test_rotate_state_skips_corrupt_current_and_preserves_valid_previous(tmp_path):
+    engine = GraphEngine(tmp_path)
+    engine.process(topology())
+    engine.process(topology())
+    valid_prev = engine.previous_path.read_text(encoding="utf-8")
+
+    engine.current_path.write_text("{corrupt", encoding="utf-8")
+    assert engine.rotate_state() is False
+    assert engine.previous_path.read_text(encoding="utf-8") == valid_prev

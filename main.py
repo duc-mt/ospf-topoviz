@@ -24,7 +24,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from src import TrackerError, __version__
+from src import TrackerError, __version__, atomic_write_text
 from src.correlation import trace_prefix
 from src.config import (
     SEED_MODES,
@@ -623,7 +623,11 @@ def run(args: argparse.Namespace, notifier: TelegramNotifier | None = None) -> i
         if not sample_path.exists():
             sample_path = config_root / "settings.yaml"
         if sample_path.exists():
-            target.write_text(sample_path.read_text(encoding="utf-8"), encoding="utf-8")
+            atomic_write_text(
+                target,
+                sample_path.read_text(encoding="utf-8"),
+                mode=0o600,
+            )
             print("[+] Created sample settings.yaml")
         else:
             print("[!] Could not locate bundled sample settings.yaml")

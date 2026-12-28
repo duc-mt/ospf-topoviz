@@ -283,3 +283,83 @@ def test_systemd_timer_does_not_require_service() -> None:
         if ln.strip() and not ln.strip().startswith("#")
     ]
     assert not any(ln.startswith("Requires=") for ln in active_lines)
+
+
+def test_init_creates_settings_yaml_with_0600_permissions(
+    tmp_path, monkeypatch
+) -> None:
+    import shutil
+
+    import main
+
+    tmp_base = tmp_path / "repo"
+    (tmp_base / "config").mkdir(parents=True)
+    shutil.copy2(
+        ROOT / "config" / "settings.yaml.example",
+        tmp_base / "config" / "settings.yaml.example",
+    )
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    monkeypatch.setattr(main, "BASE_DIR", tmp_base)
+    monkeypatch.chdir(workdir)
+
+    assert main.run(main.parse_args(["--init"])) == main.EXIT_OK
+    created = workdir / "settings.yaml"
+    assert (created.stat().st_mode & 0o777) == 0o600
+
+
+def test_run_sh_initializes_env_and_settings_with_0600_permissions(tmp_path) -> None:
+    import shutil
+    import subprocess
+
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "config").mkdir()
+    (tmp_path / ".venv" / "bin").mkdir(parents=True)
+    shutil.copy2(ROOT / "scripts" / "run.sh", tmp_path / "scripts" / "run.sh")
+    shutil.copy2(
+        ROOT / "config" / "settings.yaml.example",
+        tmp_path / "config" / "settings.yaml.example",
+    )
+    shutil.copy2(ROOT / ".env.example", tmp_path / ".env.example")
+    stub_py = tmp_path / ".venv" / "bin" / "python"
+    stub_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    stub_py.chmod(0o755)
+
+    res = subprocess.run(
+        ["sh", str(tmp_path / "scripts" / "run.sh")],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    assert ((tmp_path / "config" / "settings.yaml").stat().st_mode & 0o777) == 0o600
+    assert ((tmp_path / ".env").stat().st_mode & 0o777) == 0o600
+
+
+def test_cron_script_locks_inside_data_dir_not_tmp(tmp_path) -> None:
+    import shutil
+    import subprocess
+
+    script_src = ROOT / "scripts" / "run_ospf_cron.sh"
+    script_text = script_src.read_text(encoding="utf-8")
+    assert "/tmp/ospf-topoviz.lock" not in script_text
+    assert "${ROOT_DIR}/data" in script_text or "${DATA_DIR}" in script_text
+
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / ".venv" / "bin").mkdir(parents=True)
+    shutil.copy2(script_src, tmp_path / "scripts" / "run_ospf_cron.sh")
+    (tmp_path / "main.py").write_text("print('ok')\n", encoding="utf-8")
+    stub_py = tmp_path / ".venv" / "bin" / "python"
+    stub_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    stub_py.chmod(0o755)
+
+    res = subprocess.run(
+        ["bash", str(tmp_path / "scripts" / "run_ospf_cron.sh")],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    assert (tmp_path / "data" / ".cron.lock").exists()
