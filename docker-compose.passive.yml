@@ -1,28 +1,49 @@
 services:
   ospf-passive-frr:
-    image: quay.io/frrouting/frr:10.2.1
+    build:
+      context: .
+      dockerfile: passive/Dockerfile
     container_name: ospf-topoviz-passive-frr
     cap_add:
       - NET_ADMIN
       - NET_RAW
+    environment:
+      OSPF_PASSIVE_IFACE: "${OSPF_PASSIVE_IFACE:-gre1}"
+      OSPF_PASSIVE_ROUTER_ID: "${OSPF_PASSIVE_ROUTER_ID:-192.0.2.254}"
+      OSPF_PASSIVE_CIDR: "${OSPF_PASSIVE_CIDR:-192.0.2.0/30}"
+      OSPF_PASSIVE_AREA: "${OSPF_PASSIVE_AREA:-0.0.0.0}"
+      OSPF_BPF_MODE: "${OSPF_BPF_MODE:-}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - ./passive/frr/daemons:/etc/frr/daemons:ro
-      - ./passive/frr/frr.conf:/etc/frr/frr.conf:ro
+      - ./passive/frr/frr.conf.j2:/etc/frr/frr.conf.j2:ro
       - ./passive/filter:/opt/filter:ro
+      - frr-run:/var/run/frr
     restart: unless-stopped
     profiles: ["passive"]
 
   ospf-passive-exporter:
-    image: python:3.12-slim
+    build:
+      context: .
+      dockerfile: passive/Dockerfile
     container_name: ospf-topoviz-passive-exporter
     network_mode: "service:ospf-passive-frr"
+    depends_on:
+      - ospf-passive-frr
+    entrypoint: []
     environment:
       OSPF_TOPOVIZ_INGEST_URL: "http://host.docker.internal:8080/api/ingest/lsdb"
       OSPF_MONITOR_INGEST_TOKEN: "${OSPF_MONITOR_INGEST_TOKEN:-}"
       OSPF_PASSIVE_POLL_SECONDS: "2.0"
+      OSPF_PASSIVE_POLL_EXTERNAL: "${OSPF_PASSIVE_POLL_EXTERNAL:-false}"
     volumes:
       - .:/app:ro
+      - frr-run:/var/run/frr
     working_dir: /app
-    command: ["python", "-m", "passive.exporter"]
+    command: ["python3", "-m", "passive.exporter"]
     restart: unless-stopped
     profiles: ["passive"]
+
+volumes:
+  frr-run:

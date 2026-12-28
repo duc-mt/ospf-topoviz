@@ -994,3 +994,21 @@ def test_correlate_does_not_flag_nbr_lost_when_seed_was_not_polled_for_neighbors
     current = graph_of(square(), [curr_detail])
     report = correlate(current, [curr_detail], previous=previous)
     assert [f for f in report.findings if f.kind == NBR_LOST] == []
+
+
+# ============================================================ Phase 3: H8
+def test_area_scoped_spf_uses_parallel_link_in_secondary_area():
+    lsdb = Lsdb(
+        router_lsas=[
+            router(A, [p2p(B, "10.0.12.1", 10)], area=AREA0, abr=True),
+            router(B, [p2p(A, "10.0.12.2", 10)], area=AREA0, abr=True),
+            router(A, [p2p(B, "10.1.12.1", 20)], area=AREA1, abr=True),
+            router(B, [p2p(A, "10.1.12.2", 20)], area=AREA1, abr=True),
+        ],
+        network_lsas=[],
+        process_ids=["1"],
+        router_id=A,
+    )
+    g = graph_of(lsdb)
+    assert spf(g, A, area=AREA0).dist[B] == 10
+    assert spf(g, A, area=AREA1).dist[B] == 20

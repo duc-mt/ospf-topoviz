@@ -8,9 +8,10 @@ import logging
 import os
 import threading
 import time
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from src.parser import OSPFParser
+from src.parser import DEFAULT_MAXAGE_IGNORE_AGE, DEFAULT_STALE_AGE, OSPFParser
 from src.poller import PollBusyError, PollLock
 from src.vendors.base import (
     ExternalLsa,
@@ -250,6 +251,9 @@ class IngestCoordinator:
         token_env: str = "OSPF_MONITOR_INGEST_TOKEN",
         debounce_seconds: float = 0.0,
         dispatcher: Any = None,
+        stale_age: int = DEFAULT_STALE_AGE,
+        maxage_age: int = DEFAULT_MAXAGE_IGNORE_AGE,
+        on_render: Callable[[Any, Any], Any] | None = None,
     ) -> None:
         self.data_dir = data_dir
         self.engine = engine
@@ -258,6 +262,9 @@ class IngestCoordinator:
         self._token_env = token_env
         self.debounce_seconds = max(0.0, float(debounce_seconds))
         self.dispatcher = dispatcher
+        self.stale_age = stale_age
+        self.maxage_age = maxage_age
+        self.on_render = on_render
 
         self._lock = threading.Lock()
         self._pending: tuple[Lsdb, list[SourceDetail], dict[str, Any]] | None = None
@@ -288,8 +295,19 @@ class IngestCoordinator:
     def submit(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Validate and process (or debounce) one pushed LSDB payload."""
         lsdb, details, meta = lsdb_from_payload(payload)
+        return self.submit_lsdb(lsdb, details, meta)
+
+    def submit_lsdb(
+        self,
+        lsdb: Lsdb,
+        details: list[SourceDetail] | None = None,
+        meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Process (or debounce) a normalized ``Lsdb`` snapshot through the locked ingest pipeline."""
+        det_list = list(details or ())
+        meta_dict = dict(meta or {"device_type": "push_ingest"})
         if self.debounce_seconds <= 0:
-            run_id, ev_count = self._execute(lsdb, details, meta)
+            run_id, ev_count = self._execute(lsdb, det_list, meta_dict)
             return {
                 "accepted": True,
                 "queued": False,
@@ -298,7 +316,7 @@ class IngestCoordinator:
             }
 
         with self._lock:
-            self._pending = (lsdb, details, meta)
+            self._pending = (lsdb, det_list, meta_dict)
             self._idle.clear()
             if self._timer is not None:
                 self._timer.cancel()
@@ -338,22 +356,46 @@ class IngestCoordinator:
                 raise PollBusyError("Another poll holds the lock during ingest")
             time.sleep(0.05)
         try:
-            parsed = OSPFParser.build_topology(lsdb, meta, details)
-            _graph, diff = self.engine.process(parsed, details=details)
+            parsed = OSPFParser.build_topology(
+                lsdb,
+                meta,
+                details,
+                stale_age=self.stale_age,
+                maxage_age=self.maxage_age,
+            )
+            graph, diff = self.engine.process(parsed, details=details)
             run_id = self.engine.last_run_id
             events = list(self.engine.last_events)
-            if self.broker is not None and diff.baseline_updated:
-                self.broker.publish(
-                    "topology_updated",
-                    {
-                        "run_id": run_id,
-                        "events": len(events),
-                        "source": meta.get("device_type", "ingest"),
-                    },
-                    event_id=run_id,
-                )
-            if self.dispatcher is not None and events and diff.baseline_updated:
-                self.dispatcher.export_events(events)
-            return run_id, len(events)
+            if diff.baseline_updated and self.on_render is not None:
+                try:
+                    self.on_render(graph, diff)
+                except Exception:
+                    logger.exception("Failed to render explorer HTML after ingest")
         finally:
             lock.release()
+
+        # Perform SSE and notification I/O outside PollLock so slow sinks do not stall polls.
+        if self.broker is not None and diff.baseline_updated:
+            self.broker.publish(
+                "topology_updated",
+                {
+                    "run_id": run_id,
+                    "events": len(events),
+                    "source": meta.get("device_type", "ingest"),
+                },
+                event_id=run_id,
+            )
+        if self.dispatcher is not None:
+            from src.notifier.dispatcher import dispatch_topology_alerts
+
+            try:
+                dispatch_topology_alerts(
+                    self.dispatcher,
+                    diff,
+                    graph,
+                    events=events,
+                    send_in_sync_heartbeat=False,
+                )
+            except Exception:
+                logger.exception("Failed to dispatch alerts after ingest")
+        return run_id, len(events)

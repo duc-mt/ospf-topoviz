@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import math
 import socket
 import struct
 from collections.abc import Iterator, Sequence
@@ -137,6 +138,10 @@ def decode_bgpls_nlris(buf: bytes) -> list[dict[str, Any]]:
                 item["remote_router_id"] = desc.get("router_id", "")
                 if desc.get("pseudonode_ip"):
                     item["remote_pseudonode_ip"] = desc["pseudonode_ip"]
+            elif t == 258 and len(val) == 8:
+                local_id, remote_id = struct.unpack(">II", val)
+                item["local_link_id"] = local_id
+                item["remote_link_id"] = remote_id
             elif t == 259 and len(val) == 4:
                 item["local_ip"] = socket.inet_ntoa(val)
             elif t == 260 and len(val) == 4:
@@ -145,7 +150,12 @@ def decode_bgpls_nlris(buf: bytes) -> list[dict[str, Any]]:
                 item["ospf_route_type"] = val[0]
             elif t == 265 and len(val) >= 1:
                 plen = val[0]
-                padded = (val[1 : 1 + (plen + 7) // 8] + b"\x00\x00\x00\x00")[:4]
+                needed = (plen + 7) // 8
+                if nlri_type == NLRI_PREFIX_IPV4 and (
+                    plen > 32 or len(val) < 1 + needed
+                ):
+                    continue
+                padded = (val[1 : 1 + needed] + b"\x00\x00\x00\x00")[:4]
                 item["prefix"] = f"{socket.inet_ntoa(padded)}/{plen}"
         nlris.append(item)
     return nlris
@@ -160,13 +170,17 @@ def decode_bgpls_attr(buf: bytes) -> dict[str, Any]:
         elif t == 1088 and len(val) == 4:
             out["admin_groups"] = struct.unpack(">I", val)[0]
         elif t == 1089 and len(val) == 4:
-            out["max_bw_bps"] = struct.unpack(">f", val)[0] * 8.0
+            bw = struct.unpack(">f", val)[0]
+            if math.isfinite(bw) and bw >= 0.0:
+                out["max_bw_bps"] = bw * 8.0
         elif t == 1090 and len(val) == 4:
-            out["max_reservable_bw_bps"] = struct.unpack(">f", val)[0] * 8.0
+            bw = struct.unpack(">f", val)[0]
+            if math.isfinite(bw) and bw >= 0.0:
+                out["max_reservable_bw_bps"] = bw * 8.0
         elif t == 1091 and len(val) == 32:
-            out["unreserved_bw_bps"] = [
-                struct.unpack_from(">f", val, i * 4)[0] * 8.0 for i in range(8)
-            ]
+            vals = [struct.unpack_from(">f", val, i * 4)[0] for i in range(8)]
+            if all(math.isfinite(v) and v >= 0.0 for v in vals):
+                out["unreserved_bw_bps"] = [v * 8.0 for v in vals]
         elif t == 1092 and len(val) == 4:
             out["te_metric"] = struct.unpack(">I", val)[0]
         elif t == 1095 and 1 <= len(val) <= 3:
@@ -182,11 +196,21 @@ def decode_bgpls_attr(buf: bytes) -> dict[str, Any]:
 
 
 class BgpLsState:
-    """Stateful BGP-LS RIB-In table producing normalized OSPFv2 ``Lsdb`` snapshots."""
+    """Stateful BGP-LS Adj-RIB-In / Loc-RIB table producing normalized OSPFv2 ``Lsdb`` snapshots."""
 
     def __init__(self) -> None:
+        self._peer_nodes: dict[str, dict[tuple[str, str, str], dict[str, Any]]] = {}
+        self._peer_links: dict[
+            str,
+            dict[tuple[str, str, str, str, str, str, str, str, str], dict[str, Any]],
+        ] = {}
+        self._peer_prefixes: dict[
+            str, dict[tuple[str, str, str, int], dict[str, Any]]
+        ] = {}
         self.nodes: dict[tuple[str, str, str], dict[str, Any]] = {}
-        self.links: dict[tuple[str, str, str, str, str, str], dict[str, Any]] = {}
+        self.links: dict[
+            tuple[str, str, str, str, str, str, str, str, str], dict[str, Any]
+        ] = {}
         self.prefixes: dict[tuple[str, str, str, int], dict[str, Any]] = {}
 
     @staticmethod
@@ -198,14 +222,21 @@ class BgpLsState:
         )
 
     @staticmethod
-    def _link_key(lk: dict[str, Any]) -> tuple[str, str, str, str, str, str]:
+    def _link_key(
+        lk: dict[str, Any],
+    ) -> tuple[str, str, str, str, str, str, str, str, str]:
         return (
             dotted_area(str(lk.get("area") or "0.0.0.0")),
             str(lk.get("local_router_id") or ""),
+            str(lk.get("local_pseudonode_ip") or ""),
             str(lk.get("remote_router_id") or ""),
             str(lk.get("remote_pseudonode_ip") or ""),
             str(lk.get("local_ip") or ""),
             str(lk.get("remote_ip") or ""),
+            str(lk.get("local_link_id") if lk.get("local_link_id") is not None else ""),
+            str(
+                lk.get("remote_link_id") if lk.get("remote_link_id") is not None else ""
+            ),
         )
 
     @staticmethod
@@ -217,10 +248,23 @@ class BgpLsState:
             int(px.get("ospf_route_type") or _OSPF_ROUTE_INTRA),
         )
 
+    @staticmethod
+    def _rebuild_loc_rib(
+        per_peer: dict[str, dict[Any, dict[str, Any]]],
+    ) -> dict[Any, dict[str, Any]]:
+        merged: dict[Any, dict[str, Any]] = {}
+        for peer in sorted(per_peer):
+            merged.update(per_peer[peer])
+        return merged
+
     def apply_reach(
-        self, nlri: dict[str, Any], attrs: dict[str, Any] | None = None
+        self,
+        nlri: dict[str, Any],
+        attrs: dict[str, Any] | None = None,
+        *,
+        peer: str = "default",
     ) -> bool:
-        """Apply one advertised BGP-LS NLRI + attributes; ignores non-OSPFv2 entries."""
+        """Apply one advertised BGP-LS NLRI + attributes for ``peer``; ignores non-OSPFv2 entries."""
         if int(nlri.get("protocol_id") or 0) != PROTOCOL_OSPFV2:
             return False
         attrs = attrs or {}
@@ -229,34 +273,74 @@ class BgpLsState:
             key = self._node_key(nlri)
             if not key[1]:
                 return False
-            self.nodes[key] = {**nlri, **attrs}
+            self._peer_nodes.setdefault(peer, {})[key] = {**nlri, **attrs}
+            self.nodes = self._rebuild_loc_rib(self._peer_nodes)
             return True
         if ntype == NLRI_LINK:
             key = self._link_key(nlri)
-            if not key[1] or not key[2]:
+            if not key[1] or not key[3]:
                 return False
-            self.links[key] = {**nlri, **attrs}
+            self._peer_links.setdefault(peer, {})[key] = {**nlri, **attrs}
+            self.links = self._rebuild_loc_rib(self._peer_links)
             return True
         if ntype == NLRI_PREFIX_IPV4:
             key = self._prefix_key(nlri)
             if not key[1] or not key[2]:
                 return False
-            self.prefixes[key] = {**nlri, **attrs}
+            self._peer_prefixes.setdefault(peer, {})[key] = {**nlri, **attrs}
+            self.prefixes = self._rebuild_loc_rib(self._peer_prefixes)
             return True
         return False
 
-    def apply_unreach(self, nlri: dict[str, Any]) -> bool:
-        """Remove a withdrawn BGP-LS NLRI; returns True if an entry was present."""
+    def apply_unreach(
+        self,
+        nlri: dict[str, Any],
+        *,
+        peer: str = "default",
+    ) -> bool:
+        """Remove a withdrawn BGP-LS NLRI from ``peer``'s Adj-RIB-In and recompute Loc-RIB."""
         if int(nlri.get("protocol_id") or 0) != PROTOCOL_OSPFV2:
             return False
         ntype = int(nlri.get("nlri_type") or 0)
         if ntype == NLRI_NODE:
-            return self.nodes.pop(self._node_key(nlri), None) is not None
+            table = self._peer_nodes.get(peer)
+            if table is None or table.pop(self._node_key(nlri), None) is None:
+                return False
+            if not table:
+                self._peer_nodes.pop(peer, None)
+            self.nodes = self._rebuild_loc_rib(self._peer_nodes)
+            return True
         if ntype == NLRI_LINK:
-            return self.links.pop(self._link_key(nlri), None) is not None
+            table = self._peer_links.get(peer)
+            if table is None or table.pop(self._link_key(nlri), None) is None:
+                return False
+            if not table:
+                self._peer_links.pop(peer, None)
+            self.links = self._rebuild_loc_rib(self._peer_links)
+            return True
         if ntype == NLRI_PREFIX_IPV4:
-            return self.prefixes.pop(self._prefix_key(nlri), None) is not None
+            table = self._peer_prefixes.get(peer)
+            if table is None or table.pop(self._prefix_key(nlri), None) is None:
+                return False
+            if not table:
+                self._peer_prefixes.pop(peer, None)
+            self.prefixes = self._rebuild_loc_rib(self._peer_prefixes)
+            return True
         return False
+
+    def remove_peer(self, peer: str) -> bool:
+        """Withdraw every NLRI learned from ``peer`` and recompute Loc-RIB."""
+        changed = False
+        if self._peer_nodes.pop(peer, None):
+            self.nodes = self._rebuild_loc_rib(self._peer_nodes)
+            changed = True
+        if self._peer_links.pop(peer, None):
+            self.links = self._rebuild_loc_rib(self._peer_links)
+            changed = True
+        if self._peer_prefixes.pop(peer, None):
+            self.prefixes = self._rebuild_loc_rib(self._peer_prefixes)
+            changed = True
+        return changed
 
     def to_lsdb(self) -> Lsdb:
         """Materialize current OSPFv2 BGP-LS state into a standard neutral ``Lsdb``."""
@@ -295,18 +379,44 @@ class BgpLsState:
             "admin_groups",
             "srlgs",
         )
-        for (area, lrid, rrid, r_pnode, local_ip, remote_ip), rec in self.links.items():
+        for (
+            area,
+            lrid,
+            l_pnode,
+            rrid,
+            r_pnode,
+            local_ip,
+            remote_ip,
+            local_link_id_str,
+            _remote_link_id_str,
+        ), rec in self.links.items():
+            if l_pnode:
+                net = pseudonodes.setdefault(
+                    (l_pnode, lrid, area),
+                    NetworkLsa(address=l_pnode, dr=lrid, area=area, mask=None),
+                )
+                if rrid and rrid not in net.attached:
+                    net.attached.append(rrid)
+                continue
             rlsa = get_router(lrid, area)
             metric = rec.get("igp_metric")
             if metric is None:
                 metric = 10
+            link_data: str | None = local_ip or None
+            if link_data is None and local_link_id_str:
+                try:
+                    lid = int(local_link_id_str)
+                    if 0 < lid <= 0xFFFFFFFF:
+                        link_data = socket.inet_ntoa(struct.pack(">I", lid))
+                except ValueError:
+                    link_data = None
             if r_pnode:
                 rlsa.links.append(
                     LinkRecord(
                         kind=KIND_TRANSIT,
                         link_id=r_pnode,
                         metric=int(metric),
-                        link_data=local_ip or None,
+                        link_data=link_data,
                     )
                 )
                 net = pseudonodes.setdefault(
@@ -321,7 +431,7 @@ class BgpLsState:
                         kind=KIND_P2P,
                         link_id=rrid,
                         metric=int(metric),
-                        link_data=local_ip or None,
+                        link_data=link_data,
                     )
                 )
 
@@ -331,7 +441,7 @@ class BgpLsState:
                         adv_router=lrid,
                         area=area,
                         link_id=r_pnode or rrid,
-                        local_ip=local_ip or None,
+                        local_ip=link_data,
                         remote_ip=remote_ip or None,
                         te_metric=rec.get("te_metric"),
                         max_bw_bps=rec.get("max_bw_bps"),
@@ -343,14 +453,14 @@ class BgpLsState:
                 )
 
         for (area, rid, cidr, rtype), rec in self.prefixes.items():
+            try:
+                net = ipaddress.IPv4Network(cidr, strict=False)
+            except ValueError:
+                continue
             metric = int(
                 rec.get("prefix_metric") if rec.get("prefix_metric") is not None else 1
             )
             if rtype == _OSPF_ROUTE_INTRA:
-                try:
-                    net = ipaddress.IPv4Network(cidr, strict=False)
-                except ValueError:
-                    continue
                 get_router(rid, area).links.append(
                     LinkRecord(
                         kind=KIND_STUB,
@@ -363,7 +473,10 @@ class BgpLsState:
                 mtype = "E1" if rtype == _OSPF_ROUTE_EXT1 else "E2"
                 lsdb.external_lsas.append(
                     ExternalLsa(
-                        adv_router=rid, prefix=cidr, metric=metric, metric_type=mtype
+                        adv_router=rid,
+                        prefix=str(net),
+                        metric=metric,
+                        metric_type=mtype,
                     )
                 )
             elif rtype in (_OSPF_ROUTE_NSSA1, _OSPF_ROUTE_NSSA2):
@@ -371,7 +484,7 @@ class BgpLsState:
                 lsdb.nssa_lsas.append(
                     ExternalLsa(
                         adv_router=rid,
-                        prefix=cidr,
+                        prefix=str(net),
                         metric=metric,
                         metric_type=mtype,
                         area=area,
@@ -388,10 +501,11 @@ def translate_bgpls_update(
     *,
     reach: Sequence[tuple[dict[str, Any], dict[str, Any]]] = (),
     unreach: Sequence[dict[str, Any]] = (),
+    peer: str = "default",
 ) -> Lsdb:
     """Apply incremental reach/unreach updates to ``state`` and return an updated ``Lsdb``."""
     for nlri, attrs in reach:
-        state.apply_reach(nlri, attrs)
+        state.apply_reach(nlri, attrs, peer=peer)
     for nlri in unreach:
-        state.apply_unreach(nlri)
+        state.apply_unreach(nlri, peer=peer)
     return state.to_lsdb()

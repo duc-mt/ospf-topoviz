@@ -191,15 +191,33 @@ class SpfResult:
         return found
 
 
-def _usable(attrs: dict[str, Any], area: str | None) -> bool:
+def _is_valid_metric(metric: Any) -> bool:
+    return isinstance(metric, int) and not isinstance(metric, bool) and metric >= 0
+
+
+def _edge_metric_for_area(attrs: dict[str, Any], area: str | None) -> int | None:
+    """Return the lowest usable metric across primary + parallel_links for ``area`` (or any area if None)."""
     if (
         attrs.get("link_state") == "one-way"
     ):  # OSPF's SPF ignores a link the far end does not advertise back
-        return False
-    if area is not None and attrs.get("area") != area:
-        return False
-    metric = attrs.get("metric")
-    return isinstance(metric, int) and not isinstance(metric, bool) and metric >= 0
+        return None
+    primary_area = attrs.get("area")
+    candidates: list[int] = []
+    if area is None or primary_area == area:
+        metric = attrs.get("metric")
+        if _is_valid_metric(metric):
+            candidates.append(metric)
+    for parallel in attrs.get("parallel_links") or ():
+        p_area = parallel.get("area") or primary_area
+        if area is None or p_area == area:
+            p_metric = parallel.get("metric")
+            if _is_valid_metric(p_metric):
+                candidates.append(p_metric)
+    return min(candidates) if candidates else None
+
+
+def _usable(attrs: dict[str, Any], area: str | None) -> bool:
+    return _edge_metric_for_area(attrs, area) is not None
 
 
 def spf(graph: nx.DiGraph, source: str, area: str | None = None) -> SpfResult:
@@ -227,9 +245,10 @@ def spf(graph: nx.DiGraph, source: str, area: str | None = None) -> SpfResult:
             continue
         settled.add(u)
         for v, attrs in graph.adj[u].items():
-            if not _usable(attrs, area):
+            metric = _edge_metric_for_area(attrs, area)
+            if metric is None:
                 continue
-            nd = d + attrs["metric"]
+            nd = d + metric
             if u == source:
                 hops = {v}
             elif (

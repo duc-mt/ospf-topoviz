@@ -115,6 +115,45 @@ def _areas_of(attrs: dict[str, Any]) -> set[str]:
     return {area_key(a) for a in attrs.get("areas") or ()}
 
 
+def _edge_members(attrs: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return primary and parallel_links entries normalized with area, link_type, metric, interface_address, and te."""
+    primary_area = attrs.get("area")
+    primary_type = attrs.get("link_type")
+    members: list[dict[str, Any]] = [
+        {
+            "metric": attrs.get("metric"),
+            "area": primary_area,
+            "link_type": primary_type,
+            "interface_address": attrs.get("interface_address"),
+            "te": attrs.get("te"),
+        }
+    ]
+    for parallel in attrs.get("parallel_links") or ():
+        members.append(
+            {
+                "metric": parallel.get("metric"),
+                "area": parallel.get("area") or primary_area,
+                "link_type": parallel.get("link_type") or primary_type,
+                "interface_address": parallel.get("interface_address"),
+                "te": parallel.get("te"),
+            }
+        )
+    return members
+
+
+def _parallel_member_entry(member: dict[str, Any]) -> dict[str, Any]:
+    entry: dict[str, Any] = {"metric": member["metric"]}
+    if member.get("link_type") is not None:
+        entry["link_type"] = member["link_type"]
+    if member.get("area") is not None:
+        entry["area"] = member["area"]
+    if member.get("interface_address"):
+        entry["interface_address"] = member["interface_address"]
+    if member.get("te"):
+        entry["te"] = member["te"]
+    return entry
+
+
 def filter_graph_by_area(graph: nx.DiGraph, area: str) -> nx.DiGraph:
     """The part of ``graph`` that lives in one OSPF area, for drawing a single area on its own.
 
@@ -147,8 +186,52 @@ def filter_graph_by_area(graph: nx.DiGraph, area: str) -> nx.DiGraph:
             attrs["border_areas"] = others
         view.add_node(node, **attrs)
     for u, v, attrs in graph.edges(data=True):
-        if u in members and v in members and area_key(attrs.get("area")) == wanted:
-            view.add_edge(u, v, **attrs)
+        if u not in members or v not in members:
+            continue
+        all_members = _edge_members(attrs)
+        matching = [m for m in all_members if area_key(m.get("area")) == wanted]
+        if not matching:
+            continue
+        if area_key(all_members[0].get("area")) == wanted:
+            edge_attrs = dict(attrs)
+            rest = [_parallel_member_entry(m) for m in matching[1:]]
+            if rest:
+                edge_attrs["parallel_links"] = rest
+            else:
+                edge_attrs.pop("parallel_links", None)
+        else:
+            ordered = sorted(
+                matching,
+                key=lambda m: (
+                    m["metric"] is None,
+                    m["metric"] if m["metric"] is not None else 0,
+                ),
+            )
+            chosen = ordered[0]
+            edge_attrs = {
+                k: val
+                for k, val in attrs.items()
+                if k
+                not in (
+                    "metric",
+                    "area",
+                    "link_type",
+                    "interface_address",
+                    "te",
+                    "parallel_links",
+                )
+            }
+            edge_attrs["metric"] = chosen["metric"]
+            edge_attrs["area"] = chosen["area"]
+            edge_attrs["link_type"] = chosen["link_type"]
+            if chosen.get("interface_address"):
+                edge_attrs["interface_address"] = chosen["interface_address"]
+            if chosen.get("te"):
+                edge_attrs["te"] = chosen["te"]
+            rest = [_parallel_member_entry(m) for m in ordered[1:]]
+            if rest:
+                edge_attrs["parallel_links"] = rest
+        view.add_edge(u, v, **edge_attrs)
 
     meta = view.graph
     meta["filtered_area"] = wanted
@@ -910,15 +993,75 @@ class GraphEngine:
             self._edge_record(old, u, v) for u, v in by_edge(old_edges - new_edges)
         ]
         for u, v in by_edge(old_edges & new_edges):
-            old_metric, new_metric = (
-                old.edges[u, v].get("metric"),
-                new.edges[u, v].get("metric"),
-            )
-            if old_metric != new_metric:
-                record = self._edge_record(new, u, v)
-                record.update(old_metric=old_metric, new_metric=new_metric)
-                record.pop("metric", None)
-                diff.changed_metrics.append(record)
+            old_attrs = old.edges[u, v]
+            new_attrs = new.edges[u, v]
+            if not old_attrs.get("parallel_links") and not new_attrs.get(
+                "parallel_links"
+            ):
+                old_metric, new_metric = (
+                    old_attrs.get("metric"),
+                    new_attrs.get("metric"),
+                )
+                if old_metric != new_metric:
+                    record = self._edge_record(new, u, v)
+                    record.update(old_metric=old_metric, new_metric=new_metric)
+                    record.pop("metric", None)
+                    diff.changed_metrics.append(record)
+                continue
+            old_map = {
+                (area_key(m.get("area")), str(m.get("interface_address") or "")): m
+                for m in _edge_members(old_attrs)
+            }
+            new_map = {
+                (area_key(m.get("area")), str(m.get("interface_address") or "")): m
+                for m in _edge_members(new_attrs)
+            }
+            for key in sorted(new_map.keys() - old_map.keys()):
+                m = new_map[key]
+                rec = {
+                    "source": u,
+                    "target": v,
+                    "source_label": display_name(u, new.nodes[u]),
+                    "target_label": display_name(v, new.nodes[v]),
+                    "metric": m["metric"],
+                    "area": m["area"],
+                    "link_type": m["link_type"],
+                    "parallel": True,
+                }
+                if m.get("interface_address"):
+                    rec["interface_address"] = m["interface_address"]
+                diff.added_edges.append(rec)
+            for key in sorted(old_map.keys() - new_map.keys()):
+                m = old_map[key]
+                rec = {
+                    "source": u,
+                    "target": v,
+                    "source_label": display_name(u, old.nodes[u]),
+                    "target_label": display_name(v, old.nodes[v]),
+                    "metric": m["metric"],
+                    "area": m["area"],
+                    "link_type": m["link_type"],
+                    "parallel": True,
+                }
+                if m.get("interface_address"):
+                    rec["interface_address"] = m["interface_address"]
+                diff.removed_edges.append(rec)
+            for key in sorted(old_map.keys() & new_map.keys()):
+                old_m, new_m = old_map[key], new_map[key]
+                if old_m.get("metric") != new_m.get("metric"):
+                    rec = {
+                        "source": u,
+                        "target": v,
+                        "source_label": display_name(u, new.nodes[u]),
+                        "target_label": display_name(v, new.nodes[v]),
+                        "old_metric": old_m.get("metric"),
+                        "new_metric": new_m.get("metric"),
+                        "area": new_m.get("area"),
+                        "link_type": new_m.get("link_type"),
+                    }
+                    if new_m.get("interface_address"):
+                        rec["interface_address"] = new_m["interface_address"]
+                    diff.changed_metrics.append(rec)
         diff.changed_node_flags = self._diff_node_flags(old, new)
         diff.changed_prefixes = self._diff_prefixes(old, new)
         diff.changed_te = self._diff_te(old, new)
@@ -941,28 +1084,69 @@ class GraphEngine:
             key=lambda e: (node_sort_key(e[0]), node_sort_key(e[1])),
         )
         for u, v in common:
-            old_te = old.edges[u, v].get("te")
-            new_te = new.edges[u, v].get("te")
-            if (old_te or None) == (new_te or None):
-                continue
-            field_diffs: dict[str, dict[str, Any]] = {}
-            for key in fields:
-                ov = (old_te or {}).get(key)
-                nv = (new_te or {}).get(key)
-                if ov != nv:
-                    field_diffs[key] = {"old": ov, "new": nv}
-            if field_diffs:
-                ref = new_te or old_te or {}
-                changes_out.append(
-                    {
-                        "source": u,
-                        "target": v,
-                        "area": str(new.edges[u, v].get("area") or ""),
-                        "local_ip": ref.get("local_ip"),
-                        "remote_ip": ref.get("remote_ip"),
-                        "changes": field_diffs,
-                    }
-                )
+            old_attrs, new_attrs = old.edges[u, v], new.edges[u, v]
+            if not old_attrs.get("parallel_links") and not new_attrs.get(
+                "parallel_links"
+            ):
+                pairs = [
+                    (
+                        old_attrs.get("te"),
+                        new_attrs.get("te"),
+                        str(new_attrs.get("area") or ""),
+                    )
+                ]
+            else:
+                old_map = {
+                    (
+                        area_key(m.get("area")),
+                        str(
+                            m.get("interface_address")
+                            or (m.get("te") or {}).get("local_ip")
+                            or ""
+                        ),
+                    ): m
+                    for m in _edge_members(old_attrs)
+                }
+                new_map = {
+                    (
+                        area_key(m.get("area")),
+                        str(
+                            m.get("interface_address")
+                            or (m.get("te") or {}).get("local_ip")
+                            or ""
+                        ),
+                    ): m
+                    for m in _edge_members(new_attrs)
+                }
+                pairs = [
+                    (
+                        (old_map.get(k) or {}).get("te"),
+                        (new_map.get(k) or {}).get("te"),
+                        k[0],
+                    )
+                    for k in sorted(old_map.keys() | new_map.keys())
+                ]
+            for old_te, new_te, area in pairs:
+                if (old_te or None) == (new_te or None):
+                    continue
+                field_diffs: dict[str, dict[str, Any]] = {}
+                for key in fields:
+                    ov = (old_te or {}).get(key)
+                    nv = (new_te or {}).get(key)
+                    if ov != nv:
+                        field_diffs[key] = {"old": ov, "new": nv}
+                if field_diffs:
+                    ref = new_te or old_te or {}
+                    changes_out.append(
+                        {
+                            "source": u,
+                            "target": v,
+                            "area": area,
+                            "local_ip": ref.get("local_ip"),
+                            "remote_ip": ref.get("remote_ip"),
+                            "changes": field_diffs,
+                        }
+                    )
         return changes_out
 
     @staticmethod

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import contextlib
+import ipaddress
 import logging
 import socket
 import struct
 import threading
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -29,6 +31,9 @@ MSG_KEEPALIVE = 4
 AFI_BGPLS = 16388
 SAFI_BGPLS = 71
 
+MAX_BGP_MSG_LEN = 4096
+MAX_PEERS = 64
+
 
 def encode_bgp_message(msg_type: int, payload: bytes) -> bytes:
     """Frame a BGP-4 message with the 16-byte marker, length, and type."""
@@ -49,6 +54,37 @@ def encode_bgp_open(asn: int, hold_time: int, router_id: str) -> bytes:
         + opt_param
     )
     return encode_bgp_message(MSG_OPEN, body)
+
+
+def _parse_open(payload: bytes) -> tuple[int, int, int] | None:
+    """Parse BGP OPEN into ``(version, peer_as, hold_time)``, decoding 4-byte ASN capability 65."""
+    if len(payload) < 10:
+        return None
+    version, asn2, hold_time, _rid, opt_len = struct.unpack_from(">BHH4sB", payload, 0)
+    if 10 + opt_len > len(payload):
+        return None
+    peer_as = asn2
+    opt = payload[10 : 10 + opt_len]
+    pos = 0
+    while pos + 2 <= len(opt):
+        param_type, param_len = opt[pos], opt[pos + 1]
+        pos += 2
+        if pos + param_len > len(opt):
+            return None
+        pval = opt[pos : pos + param_len]
+        pos += param_len
+        if param_type != 2:
+            continue
+        cpos = 0
+        while cpos + 2 <= len(pval):
+            cap_code, cap_len = pval[cpos], pval[cpos + 1]
+            cpos += 2
+            if cpos + cap_len > len(pval):
+                return None
+            if cap_code == 65 and cap_len == 4:
+                peer_as = struct.unpack_from(">I", pval, cpos)[0]
+            cpos += cap_len
+    return version, peer_as, hold_time
 
 
 def _parse_path_attributes(
@@ -92,6 +128,14 @@ def _parse_path_attributes(
     return reach_nlris, unreach_nlris, ls_attrs
 
 
+def _normalize_ip(text: str) -> str:
+    clean = str(text).strip().split("%", 1)[0]
+    try:
+        return str(ipaddress.ip_address(clean))
+    except ValueError:
+        return clean
+
+
 class BgpLsCollector:
     """Passive RFC 4271 / 7752 BGP-LS TCP collector with startup baseline settle debouncing."""
 
@@ -109,6 +153,8 @@ class BgpLsCollector:
         self._stop_ev = threading.Event()
         self._lock = threading.Lock()
         self._timer: threading.Timer | None = None
+        self._peer_sockets: set[socket.socket] = set()
+        self._recv_timeout: float = 2.0
 
     @property
     def server_port(self) -> int:
@@ -139,12 +185,19 @@ class BgpLsCollector:
         )
 
     def stop(self) -> None:
-        """Stop listener socket and cancel pending emit timer."""
+        """Stop listener socket, close active peer sockets, and cancel pending emit timer."""
         self._stop_ev.set()
         with self._lock:
             if self._timer is not None:
                 self._timer.cancel()
                 self._timer = None
+            sockets = list(self._peer_sockets)
+            self._peer_sockets.clear()
+        for sock in sockets:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(OSError):
+                sock.close()
         if self._srv_sock is not None:
             with contextlib.suppress(OSError):
                 self._srv_sock.close()
@@ -181,6 +234,40 @@ class BgpLsCollector:
             except Exception:
                 logger.exception("BGP-LS on_lsdb callback failed")
 
+    def _allowed_peer_as(self, peer_ip: str) -> tuple[bool, int | None]:
+        """Check configured peer allowlist; default to loopback-only when ``peers`` is empty."""
+        norm = _normalize_ip(peer_ip)
+        if self.config.peers:
+            for entry in self.config.peers:
+                raw_addr = (
+                    entry.get("address") or entry.get("ip") or entry.get("host") or ""
+                )
+                if _normalize_ip(str(raw_addr)) != norm:
+                    continue
+                raw_as = entry.get("remote_as")
+                if raw_as is None:
+                    raw_as = entry.get("asn")
+                if raw_as is None:
+                    raw_as = entry.get("peer_as")
+                if raw_as is None or str(raw_as).strip() == "":
+                    return True, None
+                try:
+                    return True, int(raw_as)
+                except ValueError:
+                    return False, None
+            logger.warning("Rejecting unauthorized BGP-LS peer %s", peer_ip)
+            return False, None
+        try:
+            if ipaddress.ip_address(norm).is_loopback:
+                return True, None
+        except ValueError:
+            pass
+        logger.warning(
+            "Rejecting non-loopback BGP-LS peer %s (configure realtime.bgpls.peers)",
+            peer_ip,
+        )
+        return False, None
+
     def _accept_loop(self) -> None:
         while not self._stop_ev.is_set() and self._srv_sock is not None:
             try:
@@ -189,65 +276,140 @@ class BgpLsCollector:
                 continue
             except OSError:
                 break
+            allowed, expected_as = self._allowed_peer_as(addr[0])
+            if not allowed:
+                with contextlib.suppress(OSError):
+                    conn.close()
+                continue
+            with self._lock:
+                if len(self._peer_sockets) >= MAX_PEERS:
+                    logger.warning(
+                        "Rejecting BGP-LS peer %s: MAX_PEERS (%d) reached",
+                        addr[0],
+                        MAX_PEERS,
+                    )
+                    with contextlib.suppress(OSError):
+                        conn.close()
+                    continue
+                self._peer_sockets.add(conn)
             threading.Thread(
                 target=self._handle_peer,
-                args=(conn, addr),
-                name=f"bgpls-{addr[0]}",
+                args=(conn, addr, expected_as),
+                name=f"bgpls-{addr[0]}:{addr[1]}",
                 daemon=True,
             ).start()
 
-    @staticmethod
-    def _recv_exact(sock: socket.socket, n: int) -> bytes:
-        buf = bytearray()
-        while len(buf) < n:
-            chunk = sock.recv(n - len(buf))
-            if not chunk:
-                return b""
-            buf.extend(chunk)
-        return bytes(buf)
-
-    def _handle_peer(self, conn: socket.socket, addr: tuple[str, int]) -> None:
-        conn.settimeout(2.0)
+    def _handle_peer(
+        self,
+        conn: socket.socket,
+        addr: tuple[str, int],
+        expected_as: int | None = None,
+    ) -> None:
+        peer_id = f"{addr[0]}:{addr[1]}"
+        conn.settimeout(self._recv_timeout)
+        rx_buf = bytearray()
+        open_received = False
+        effective_hold = max(1.0, float(self.config.hold_time))
+        last_rx = time.monotonic()
         try:
             while not self._stop_ev.is_set():
                 try:
-                    hdr = self._recv_exact(conn, 19)
+                    chunk = conn.recv(4096)
                 except TimeoutError:
-                    continue
-                if len(hdr) < 19 or hdr[:16] != _BGP_MARKER:
-                    break
-                msg_len = struct.unpack_from(">H", hdr, 16)[0]
-                msg_type = hdr[18]
-                payload_len = msg_len - 19
-                if payload_len < 0:
-                    break
-                payload = self._recv_exact(conn, payload_len) if payload_len else b""
-                if len(payload) < payload_len:
-                    break
-
-                if msg_type == MSG_OPEN:
-                    conn.sendall(
-                        encode_bgp_open(
-                            self.config.local_as,
-                            self.config.hold_time,
-                            self.config.router_id,
+                    if time.monotonic() - last_rx > effective_hold:
+                        logger.warning(
+                            "BGP-LS peer %s hold timer expired (%.1fs)",
+                            peer_id,
+                            effective_hold,
                         )
-                    )
-                    conn.sendall(encode_bgp_message(MSG_KEEPALIVE, b""))
-                elif msg_type == MSG_KEEPALIVE:
-                    conn.sendall(encode_bgp_message(MSG_KEEPALIVE, b""))
-                elif msg_type == MSG_UPDATE:
-                    self._process_update(payload)
-                elif msg_type == MSG_NOTIFICATION:
-                    logger.warning("BGP-LS peer %s sent NOTIFICATION", addr[0])
+                        break
+                    continue
+                if not chunk:
+                    break
+                last_rx = time.monotonic()
+                rx_buf.extend(chunk)
+
+                close_peer = False
+                while len(rx_buf) >= 19:
+                    if rx_buf[:16] != _BGP_MARKER:
+                        close_peer = True
+                        break
+                    msg_len = struct.unpack_from(">H", rx_buf, 16)[0]
+                    msg_type = rx_buf[18]
+                    if msg_len < 19 or msg_len > MAX_BGP_MSG_LEN:
+                        logger.warning(
+                            "BGP-LS peer %s sent invalid message length %d",
+                            peer_id,
+                            msg_len,
+                        )
+                        close_peer = True
+                        break
+                    if len(rx_buf) < msg_len:
+                        break
+                    payload = bytes(rx_buf[19:msg_len])
+                    del rx_buf[:msg_len]
+
+                    if msg_type == MSG_OPEN:
+                        parsed = _parse_open(payload)
+                        if parsed is None or parsed[0] != 4:
+                            conn.sendall(
+                                encode_bgp_message(MSG_NOTIFICATION, bytes([2, 1]))
+                            )
+                            close_peer = True
+                            break
+                        _ver, peer_as, peer_hold = parsed
+                        if expected_as is not None and peer_as != expected_as:
+                            logger.warning(
+                                "BGP-LS peer %s ASN mismatch: got %d, expected %d",
+                                peer_id,
+                                peer_as,
+                                expected_as,
+                            )
+                            conn.sendall(
+                                encode_bgp_message(MSG_NOTIFICATION, bytes([2, 2]))
+                            )
+                            close_peer = True
+                            break
+                        if peer_hold > 0:
+                            effective_hold = float(
+                                min(self.config.hold_time, peer_hold)
+                                if self.config.hold_time > 0
+                                else peer_hold
+                            )
+                        open_received = True
+                        conn.sendall(
+                            encode_bgp_open(
+                                self.config.local_as,
+                                self.config.hold_time,
+                                self.config.router_id,
+                            )
+                        )
+                        conn.sendall(encode_bgp_message(MSG_KEEPALIVE, b""))
+                    elif msg_type == MSG_KEEPALIVE:
+                        conn.sendall(encode_bgp_message(MSG_KEEPALIVE, b""))
+                    elif msg_type == MSG_UPDATE:
+                        if not open_received:
+                            close_peer = True
+                            break
+                        self._process_update(payload, peer=peer_id)
+                    elif msg_type == MSG_NOTIFICATION:
+                        logger.warning("BGP-LS peer %s sent NOTIFICATION", peer_id)
+                        close_peer = True
+                        break
+                if close_peer:
                     break
         except OSError:
             pass
         finally:
+            with self._lock:
+                self._peer_sockets.discard(conn)
+                removed = self.state.remove_peer(peer_id)
             with contextlib.suppress(OSError):
                 conn.close()
+            if removed and not self._stop_ev.is_set():
+                self.schedule_emit()
 
-    def _process_update(self, payload: bytes) -> None:
+    def _process_update(self, payload: bytes, *, peer: str = "default") -> None:
         if len(payload) < 4:
             return
         withdrawn_len = struct.unpack_from(">H", payload, 0)[0]
@@ -255,14 +417,16 @@ class BgpLsCollector:
         if attr_pos + 2 > len(payload):
             return
         attrs_len = struct.unpack_from(">H", payload, attr_pos)[0]
+        if attr_pos + 2 + attrs_len > len(payload):
+            return
         attrs_bytes = payload[attr_pos + 2 : attr_pos + 2 + attrs_len]
         reach_nlris, unreach_nlris, ls_attrs = _parse_path_attributes(attrs_bytes)
         changed = False
         with self._lock:
             for nlri in reach_nlris:
-                changed = self.state.apply_reach(nlri, ls_attrs) or changed
+                changed = self.state.apply_reach(nlri, ls_attrs, peer=peer) or changed
             for nlri in unreach_nlris:
-                changed = self.state.apply_unreach(nlri) or changed
+                changed = self.state.apply_unreach(nlri, peer=peer) or changed
         if changed:
             self.schedule_emit()
 

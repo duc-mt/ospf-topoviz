@@ -62,7 +62,7 @@ from src.graph_engine import (
 from src.metrics import render_prometheus_metrics
 from src.poller import PollBusyError, PollLock
 from src.realtime.ingest import IngestCoordinator
-from src.visualizer import VisualOptions
+from src.visualizer import TopologyVisualizer, VisualOptions
 
 logger = logging.getLogger("ospf_tracker.web")
 
@@ -303,14 +303,63 @@ class WebApp:
         output_html: str | Path,
         options: VisualOptions | None = None,
         poll_fn: Callable[[], int] | None = None,
+        *,
+        settings: dict[str, Any] | None = None,
+        notifier: Any = None,
+        dispatcher: Any = None,
     ) -> None:
+        from src.config import maxage_lsa_age, stale_lsa_age
+        from src.notifier.dispatcher import NotifierDispatcher
+        from src.parser import DEFAULT_MAXAGE_IGNORE_AGE, DEFAULT_STALE_AGE
+
         self.data_dir = Path(data_dir)
         self.output_html = Path(output_html)
         self.options = options or VisualOptions()
+        self.settings = settings or {}
         self.engine = GraphEngine(self.data_dir)
         self.history = HistoryStore(self.data_dir / "history" / "history.db")
         self.broker = EventBroker()
-        self.ingest = IngestCoordinator(self.data_dir, self.engine, self.broker)
+
+        rt_cfg = (
+            self.settings.get("realtime")
+            if isinstance(self.settings.get("realtime"), dict)
+            else {}
+        )
+        ingest_cfg = (
+            rt_cfg.get("ingest") if isinstance(rt_cfg.get("ingest"), dict) else {}
+        )
+        raw_enabled = ingest_cfg.get("enabled", True)
+        if isinstance(raw_enabled, str):
+            self.ingest_enabled = raw_enabled.strip().lower() not in (
+                "false",
+                "0",
+                "no",
+                "off",
+            )
+        else:
+            self.ingest_enabled = bool(raw_enabled)
+
+        token_env = str(ingest_cfg.get("token_env") or "OSPF_MONITOR_INGEST_TOKEN")
+        debounce_seconds = float(ingest_cfg.get("debounce_seconds", 0.0))
+
+        if dispatcher is None and (
+            notifier is not None or self.settings.get("alerting")
+        ):
+            dispatcher = NotifierDispatcher.from_settings(
+                self.settings, telegram=notifier
+            )
+
+        self.ingest = IngestCoordinator(
+            self.data_dir,
+            self.engine,
+            self.broker,
+            token_env=token_env,
+            debounce_seconds=debounce_seconds,
+            dispatcher=dispatcher,
+            stale_age=stale_lsa_age(self.settings, DEFAULT_STALE_AGE),
+            maxage_age=maxage_lsa_age(self.settings, DEFAULT_MAXAGE_IGNORE_AGE),
+            on_render=self._render_explorer_html,
+        )
         self.coordinator = PollCoordinator(
             poll_fn, self.data_dir / ".poll.lock", on_complete=self._notify_poll_done
         )
@@ -318,6 +367,10 @@ class WebApp:
         self._scenes: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._scene_lock = threading.Lock()
         self._last_notified_run_id: str | None = None
+
+    def _render_explorer_html(self, graph: nx.DiGraph, diff: Any) -> None:
+        page = TopologyVisualizer(output_path=self.output_html, options=self.options)
+        page.render(graph, diff)
 
     def _notify_poll_done(self) -> None:
         latest = self.history.list_runs(1)
@@ -691,6 +744,10 @@ class WebApp:
     def _ingest_lsdb(
         self, body: bytes, headers: dict[str, str], client_host: str
     ) -> Response:
+        if not self.ingest_enabled:
+            raise ApiError(
+                HTTPStatus.FORBIDDEN, "LSDB push ingest is disabled in settings"
+            )
         lower_headers = {k.lower(): v for k, v in headers.items()}
         if not self.ingest.verify_token(
             lower_headers.get("authorization"), remote_host=client_host
@@ -876,6 +933,9 @@ def create_server(
     options: VisualOptions | None = None,
     poll_fn: Callable[[], int] | None = None,
     poll_interval: float = 0,
+    settings: dict[str, Any] | None = None,
+    notifier: Any = None,
+    dispatcher: Any = None,
 ) -> ThreadingHTTPServer:
     """Bind the server (``port=0`` picks a free one; see ``server.server_port``) without starting it.
 
@@ -886,6 +946,9 @@ def create_server(
         options: Look-and-feel of the scenes drawn for past runs.
         poll_fn: What ``POST /api/poll`` runs (it should return an exit code); ``None`` = no polling.
         poll_interval: Seconds between polls the server starts itself (0 = only on request).
+        settings: Optional application settings dict (used for ``realtime.ingest`` and ``alerting``).
+        notifier: Optional pre-built TelegramNotifier instance.
+        dispatcher: Optional pre-built NotifierDispatcher instance.
 
     The result carries the application as ``.app``; ``run_server`` starts the schedule and serves.
 
@@ -900,6 +963,9 @@ def create_server(
         else base.parent / "output" / "topology.html",
         options,
         poll_fn,
+        settings=settings,
+        notifier=notifier,
+        dispatcher=dispatcher,
     )
     try:
         v6 = ipaddress.ip_address(host).version == 6

@@ -26,8 +26,8 @@ python main.py --replay samples/vyos
 - **Credential-safe** — passwords never have to touch disk; `OSPF_MONITOR_*` env vars override the config file
 - **Telegram Alerting & Production Scheduling** — automated dispatch of topology changes, cross-check anomaly findings, and crash alerts, with non-blocking concurrency locking. See [docs/TELEGRAM_ALERTING.md](docs/TELEGRAM_ALERTING.md).
 
-> [!WARNING]
-> **Experimental — Do Not Use on Production Networks:** **Passive OSPF mode** (`docker-compose.passive.yml`, `passive/`, `--doctor-passive`) and the **BGP-LS collector** (`--bgpls`, `realtime.bgpls`) are currently experimental and have known safety, isolation, and protocol-handling issues (including eBPF filter bypasses, missing passive stub-router/DR-priority protections, unauthenticated BGP-LS ingestion, and unlocked concurrent state writes). Do **not** deploy them against production networks until Phase 3 fixes are completed.
+> [!NOTE]
+> For non-loopback **BGP-LS** deployments (`--bgpls`, `realtime.bgpls`), configure `realtime.bgpls.peers` with allowed peer IPs and `remote_as` values — connections from non-loopback addresses are rejected unless explicitly allowlisted. See [passive/README.md](passive/README.md) for the hardened passive FRR sidecar setup.
 
 ---
 

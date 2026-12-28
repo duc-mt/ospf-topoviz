@@ -1,7 +1,7 @@
 frr defaults traditional
 hostname ospf-passive-listener
 !
-ip forwarding
+no ip forwarding
 !
 route-map TO_KERNEL deny 200
 !
@@ -9,9 +9,11 @@ ip protocol ospf route-map TO_KERNEL
 !
 interface {{ iface_name }}
  ip ospf network point-to-point
+ ip ospf priority 0
 !
 router ospf
  ospf router-id {{ router_id }}
+ max-metric router-lsa administrative
  network {{ interface_cidr }} area {{ ospf_area }}
  capability opaque
 !

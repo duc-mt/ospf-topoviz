@@ -138,3 +138,259 @@ def test_show_bgpls_config_prints_iosxr_frr_eos_junos_snippets(capsys) -> None:
     rendered = render_bgpls_router_configs(local_as=65001, collector_ip="192.0.2.100")
     assert "65001" in rendered
     assert "192.0.2.100" in rendered
+
+
+def test_serve_bgpls_callback_respects_poll_lock_and_dispatches_via_ingest(
+    tmp_path, monkeypatch
+) -> None:
+    import argparse
+    import time
+
+    from src.poller import PollLock
+    from src.vendors.base import KIND_P2P, LinkRecord, RouterLsa
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    out_html = tmp_path / "topology.html"
+    monkeypatch.setattr(main, "DATA_DIR", data_dir)
+    monkeypatch.setattr(main, "OUTPUT_HTML", out_html)
+    monkeypatch.setattr(
+        main,
+        "load_settings",
+        lambda *_a, **_kw: {
+            "realtime": {
+                "bgpls": {
+                    "enabled": True,
+                    "listen_address": "127.0.0.1",
+                    "listen_port": 0,
+                    "settle_seconds": 0.0,
+                }
+            }
+        },
+    )
+
+    captured: dict = {}
+    orig_init = BgpLsCollector.__init__
+
+    def spy_init(self, config, on_lsdb=None):
+        captured["on_lsdb"] = on_lsdb
+        orig_init(self, config, on_lsdb=on_lsdb)
+
+    def fake_run_server(server):
+        captured["server"] = server
+        server.server_close()
+
+    monkeypatch.setattr(BgpLsCollector, "__init__", spy_init)
+    monkeypatch.setattr("src.web.server.run_server", fake_run_server)
+
+    args = argparse.Namespace(
+        config=str(tmp_path / "settings.yaml"),
+        port=0,
+        dry_run=False,
+        trace=None,
+        serve=True,
+        bgpls=True,
+    )
+    assert main.serve(args) == main.EXIT_OK
+    on_lsdb = captured["on_lsdb"]
+    lsdb = Lsdb(
+        router_lsas=[
+            RouterLsa(
+                router_id="10.0.0.1",
+                area="0.0.0.0",
+                links=[LinkRecord(KIND_P2P, "10.0.0.2", 10, link_data="10.12.0.1")],
+            ),
+            RouterLsa(
+                router_id="10.0.0.2",
+                area="0.0.0.0",
+                links=[LinkRecord(KIND_P2P, "10.0.0.1", 10, link_data="10.12.0.2")],
+            ),
+        ]
+    )
+
+    state_file = data_dir / "current_state.json"
+    with PollLock(data_dir / ".poll.lock"):
+        worker = threading.Thread(target=on_lsdb, args=(lsdb,))
+        worker.start()
+        time.sleep(0.25)
+        assert not state_file.exists(), (
+            "BGP-LS callback bypassed PollLock and wrote current_state.json"
+        )
+
+    worker.join(timeout=5.0)
+    assert not worker.is_alive()
+    assert state_file.exists()
+    assert out_html.exists()
+
+
+def _node_update_wire(router_id: str) -> bytes:
+    node_desc = _tlv(514, socket.inet_aton("0.0.0.0")) + _tlv(
+        515, socket.inet_aton(router_id)
+    )
+    node_body = struct.pack(">BQ", 3, 0) + _tlv(256, node_desc)
+    node_nlri = struct.pack(">HH", 1, len(node_body)) + node_body
+    mp_reach_val = (
+        struct.pack(">HBB4sB", 16388, 71, 4, socket.inet_aton("192.0.2.1"), 0)
+        + node_nlri
+    )
+    mp_reach_attr = struct.pack(">BBH", 0x90, 14, len(mp_reach_val)) + mp_reach_val
+    update_payload = struct.pack(">HH", 0, len(mp_reach_attr)) + mp_reach_attr
+    return encode_bgp_message(2, update_payload)
+
+
+def test_bgpls_partial_tcp_reads_across_socket_timeout_preserve_framing(
+    monkeypatch,
+) -> None:
+    import time
+
+    orig_settimeout = socket.socket.settimeout
+
+    def fast_timeout(self, value):
+        return orig_settimeout(self, 0.05 if value == 2.0 else value)
+
+    monkeypatch.setattr(socket.socket, "settimeout", fast_timeout)
+
+    emitted: list[Lsdb] = []
+    done = threading.Event()
+
+    def on_lsdb(lsdb: Lsdb) -> None:
+        emitted.append(lsdb)
+        done.set()
+
+    cfg = BgplsConfig(
+        enabled=True,
+        listen_address="127.0.0.1",
+        listen_port=0,
+        local_as=65001,
+        router_id="192.0.2.100",
+        settle_seconds=0.05,
+        hold_time=5,
+    )
+    collector = BgpLsCollector(cfg, on_lsdb=on_lsdb)
+    collector._recv_timeout = 0.05
+    collector.start()
+    try:
+        with socket.create_connection(
+            ("127.0.0.1", collector.server_port), timeout=3.0
+        ) as sock:
+            sock.sendall(encode_bgp_open(asn=65002, hold_time=5, router_id="10.0.0.1"))
+            hdr = sock.recv(19)
+            assert len(hdr) == 19 and hdr[18] == 1
+            open_len = struct.unpack(">H", hdr[16:18])[0] - 19
+            if open_len > 0:
+                sock.recv(open_len)
+
+            frame = _build_bgpls_wire_update()
+            # Split both header (19B) and payload across recv timeouts
+            sock.sendall(frame[:10])
+            time.sleep(0.09)
+            sock.sendall(frame[10:25])
+            time.sleep(0.09)
+            sock.sendall(frame[25:])
+            assert done.wait(timeout=3.0)
+    finally:
+        collector.stop()
+
+    assert any(r.router_id == "10.0.0.1" for r in emitted[-1].router_lsas)
+
+
+def test_bgpls_multi_peer_disconnect_withdraws_only_disconnected_peer_routes() -> None:
+    emitted: list[Lsdb] = []
+    got_both = threading.Event()
+    got_after_drop = threading.Event()
+
+    def on_lsdb(lsdb: Lsdb) -> None:
+        emitted.append(lsdb)
+        rids = {r.router_id for r in lsdb.router_lsas}
+        if rids == {"10.0.0.1", "10.0.0.2", "10.0.0.3"}:
+            got_both.set()
+        elif got_both.is_set() and rids == {"10.0.0.2", "10.0.0.3"}:
+            got_after_drop.set()
+
+    cfg = BgplsConfig(
+        enabled=True,
+        listen_address="127.0.0.1",
+        listen_port=0,
+        local_as=65001,
+        router_id="192.0.2.100",
+        settle_seconds=0.05,
+        hold_time=10,
+    )
+    collector = BgpLsCollector(cfg, on_lsdb=on_lsdb)
+    collector.start()
+    try:
+        p1 = socket.create_connection(("127.0.0.1", collector.server_port), timeout=3.0)
+        p2 = socket.create_connection(("127.0.0.1", collector.server_port), timeout=3.0)
+        for sock, rid in ((p1, "10.0.0.1"), (p2, "10.0.0.3")):
+            sock.sendall(encode_bgp_open(asn=65002, hold_time=10, router_id=rid))
+            hdr = sock.recv(19)
+            assert len(hdr) == 19 and hdr[18] == 1
+            open_len = struct.unpack(">H", hdr[16:18])[0] - 19
+            if open_len > 0:
+                sock.recv(open_len)
+
+        p1.sendall(_node_update_wire("10.0.0.1"))
+        p1.sendall(_node_update_wire("10.0.0.2"))
+        p2.sendall(_node_update_wire("10.0.0.2"))
+        p2.sendall(_node_update_wire("10.0.0.3"))
+        assert got_both.wait(timeout=3.0)
+
+        p1.close()
+        assert got_after_drop.wait(timeout=3.0)
+        p2.close()
+    finally:
+        collector.stop()
+
+
+def test_bgpls_enforces_peer_ip_and_open_asn_allowlist() -> None:
+    emitted: list[Lsdb] = []
+    cfg_asn = BgplsConfig(
+        enabled=True,
+        listen_address="127.0.0.1",
+        listen_port=0,
+        local_as=65001,
+        router_id="192.0.2.100",
+        settle_seconds=0.05,
+        peers=[{"address": "127.0.0.1", "remote_as": 65002}],
+    )
+    collector = BgpLsCollector(cfg_asn, on_lsdb=emitted.append)
+    collector.start()
+    try:
+        with socket.create_connection(
+            ("127.0.0.1", collector.server_port), timeout=3.0
+        ) as sock:
+            sock.sendall(encode_bgp_open(asn=65999, hold_time=90, router_id="10.0.0.1"))
+            hdr = sock.recv(19)
+            assert len(hdr) == 19 and hdr[18] == 3  # NOTIFICATION
+            sock.sendall(_node_update_wire("10.0.0.99"))
+    finally:
+        collector.stop()
+    assert emitted == []
+
+    cfg_ip = BgplsConfig(
+        enabled=True,
+        listen_address="127.0.0.1",
+        listen_port=0,
+        local_as=65001,
+        router_id="192.0.2.100",
+        settle_seconds=0.05,
+        peers=[{"address": "192.0.2.55", "remote_as": 65002}],
+    )
+    collector2 = BgpLsCollector(cfg_ip, on_lsdb=emitted.append)
+    collector2.start()
+    try:
+        with socket.create_connection(
+            ("127.0.0.1", collector2.server_port), timeout=3.0
+        ) as sock:
+            sock.settimeout(2.0)
+            try:
+                sock.sendall(
+                    encode_bgp_open(asn=65002, hold_time=90, router_id="10.0.0.1")
+                )
+                data = sock.recv(19)
+                assert data == b""
+            except (ConnectionResetError, BrokenPipeError):
+                pass
+    finally:
+        collector2.stop()
+    assert emitted == []
