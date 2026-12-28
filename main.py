@@ -925,6 +925,7 @@ def serve(args: argparse.Namespace, notifier: TelegramNotifier | None = None) ->
         options=VisualOptions.from_settings(settings.get("visualization")),
         poll_fn=poll_once,
         poll_interval=options.poll_interval,
+        poll_cooldown=options.poll_cooldown,
         settings=settings,
         notifier=notifier,
     )
