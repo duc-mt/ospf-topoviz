@@ -591,6 +591,15 @@ def build_telegram_notifier(settings: dict | None = None) -> TelegramNotifier:
     return TelegramNotifier(config)
 
 
+@dataclass
+class _AlertPayload:
+    settings: dict[str, Any]
+    diff: TopologyDiff
+    graph: Any
+    image_path: str | None
+    events: list[Any]
+
+
 def run(args: argparse.Namespace, notifier: TelegramNotifier | None = None) -> int:
     """Execute the full pipeline once."""
     if args.init:
@@ -699,17 +708,31 @@ def run(args: argparse.Namespace, notifier: TelegramNotifier | None = None) -> i
         raise PollBusyError(
             f"Another poll is already running (lock {lock.path}); this run was skipped"
         )
+    alert_payload: _AlertPayload | None = None
     try:
-        return _run_pipeline(args, notifier)
+        exit_code, alert_payload = _run_pipeline(args, notifier)
     finally:
         if lock is not None:
             lock.release()
 
+    # Dispatch notifications after releasing PollLock so slow I/O never stalls ingests or polls.
+    if alert_payload is not None and not args.dry_run:
+        dispatch_alerts(
+            alert_payload.settings,
+            alert_payload.diff,
+            alert_payload.graph,
+            image_path=alert_payload.image_path,
+            notifier=notifier,
+            events=alert_payload.events,
+        )
+    return exit_code
+
 
 def _run_pipeline(
     args: argparse.Namespace, notifier: TelegramNotifier | None = None
-) -> int:
+) -> tuple[int, _AlertPayload | None]:
     """Poll, parse, build the graph, report and draw once (``run`` holds the poll lock around this)."""
+    _ = notifier
     area = (
         parse_area_id(args.area) if args.area else None
     )  # fail before any SSH traffic
@@ -731,7 +754,7 @@ def _run_pipeline(
             print(
                 "\nTip: Run with '--init' to create a sample settings.yaml template.\n"
             )
-            return EXIT_ERROR
+            return EXIT_ERROR, None
         raise
 
     # Build every stage first so configuration/import problems surface before any SSH traffic.
@@ -874,28 +897,24 @@ def _run_pipeline(
             print(f" Explorer  : {page.render(graph, diff, trace=trace)}")
     print()
 
-    # 5. Dispatch alerts and event exporters if configured (never on --dry-run)
-    if not args.dry_run:
-        dispatch_alerts(
-            settings,
-            diff,
-            graph,
-            image_path=str(image) if image else None,
-            notifier=notifier,
-            events=engine.last_events,
-        )
-
     if args.dry_run:
         return (
             EXIT_FINDINGS
             if args.fail_on_findings and diff.critical_findings
             else EXIT_OK
-        )
+        ), None
+    alert_payload = _AlertPayload(
+        settings=settings,
+        diff=diff,
+        graph=graph,
+        image_path=str(image) if image else None,
+        events=list(engine.last_events),
+    )
     if not diff.baseline_updated:
-        return EXIT_SUSPECT
+        return EXIT_SUSPECT, alert_payload
     return (
         EXIT_FINDINGS if args.fail_on_findings and diff.critical_findings else EXIT_OK
-    )
+    ), alert_payload
 
 
 def serve(args: argparse.Namespace, notifier: TelegramNotifier | None = None) -> int:

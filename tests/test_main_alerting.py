@@ -711,3 +711,54 @@ def test_dry_run_with_explicit_html_output_writes_only_explicit_path(
         encoding="utf-8"
     )
     assert live_html.read_text(encoding="utf-8") == "LIVE HTML"
+
+
+def test_cli_dispatches_alerts_after_releasing_poll_lock(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.poller import PollLock
+
+    cfg = tmp_path / "settings.yaml"
+    cfg.write_text("alerting:\n  enabled: true\n", encoding="utf-8")
+    data_dir = tmp_path / "data"
+    monkeypatch.setattr(cli, "DATA_DIR", data_dir)
+    monkeypatch.setattr(cli, "OUTPUT_HTML", tmp_path / "live.html")
+    monkeypatch.setattr(cli, "OUTPUT_IMAGE", tmp_path / "live.png")
+
+    observed: list[tuple[bool, bool]] = []
+    notifier = MagicMock(spec=TelegramNotifier)
+    notifier.config = TelegramConfig(
+        enabled=True,
+        bot_token="test_tok",
+        chat_id="123456",
+        min_severity="info",
+    )
+
+    def send_check(**kwargs) -> bool:
+        lock_path = data_dir / ".poll.lock"
+        held = PollLock.is_held(lock_path)
+        probe = PollLock(lock_path)
+        acquired = probe.acquire()
+        if acquired:
+            probe.release()
+        observed.append((held, acquired))
+        return True
+
+    notifier.send_alert.side_effect = send_check
+
+    rc = cli.run(
+        cli.parse_args(
+            [
+                "--config",
+                str(cfg),
+                "--replay",
+                "samples/vyos",
+                "--output",
+                str(tmp_path / "topology.html"),
+            ]
+        ),
+        notifier=notifier,
+    )
+    assert rc == cli.EXIT_OK
+    assert len(observed) == 1
+    assert observed[0] == (False, True)
