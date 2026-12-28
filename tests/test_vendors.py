@@ -260,3 +260,169 @@ def test_vendor_sample_reports_interface_addresses(vendor):
         if e["link_type"] != "attachment"
     }
     assert got == EXPECTED_INTERFACES
+
+
+def test_truncated_cisco_and_huawei_lsas_do_not_create_empty_ghost_nodes():
+    from src.vendors.cisco_style import CiscoStyleTextAdapter
+    from src.vendors.huawei import HuaweiAdapter
+
+    # Reuse real repo samples with ID lines stripped to simulate truncated LSAs
+    ios_r, ios_n = load("cisco_ios")
+    ios_r_trunc = ios_r + (
+        "\n  LS age: 100\n  LS Type: Router Links\n"
+        "    Link connected to: another Router (point-to-point)\n"
+        "       TOS 0 Metrics: 10\n"
+    )
+    ios_n_trunc = ios_n + (
+        "\n  LS age: 100\n  LS Type: Network Links\n  Network Mask: /24\n"
+    )
+    ios_lsdb = CiscoStyleTextAdapter("Cisco IOS").parse(ios_r_trunc, ios_n_trunc, None)
+    assert all(r.router_id for r in ios_lsdb.router_lsas)
+    assert all(n.address for n in ios_lsdb.network_lsas)
+    assert all(lk.link_id for r in ios_lsdb.router_lsas for lk in r.links)
+    ios_ids = {n["id"] for n in OSPFParser.build_topology(ios_lsdb)["nodes"]}
+    assert "" not in ios_ids and "net-" not in ios_ids
+
+    hw_r, hw_n = load("huawei")
+    hw_r_trunc = hw_r + "\n  Type      : Router\n  Ls age    : 100\n"
+    hw_n_trunc = hw_n + "\n  Type      : Network\n  Ls age    : 100\n"
+    hw_lsdb = HuaweiAdapter().parse(hw_r_trunc, hw_n_trunc, None)
+    assert all(r.router_id for r in hw_lsdb.router_lsas)
+    assert all(n.address for n in hw_lsdb.network_lsas)
+    hw_ids = {n["id"] for n in OSPFParser.build_topology(hw_lsdb)["nodes"]}
+    assert "" not in hw_ids and "net-" not in hw_ids
+
+
+def test_genie_cisco_and_junos_missing_ids_do_not_create_none_or_empty_nodes():
+    from src.vendors.genie_cisco import GenieCiscoAdapter
+    from src.vendors.genie_junos import GenieJunosAdapter
+
+    gc = GenieCiscoAdapter.__new__(GenieCiscoAdapter)
+    router_data = {
+        "vrf": {
+            "default": {
+                "address_family": {
+                    "ipv4": {
+                        "instance": {
+                            "1": {
+                                "areas": {
+                                    "0.0.0.0": {
+                                        "database": {
+                                            "lsa_types": {
+                                                1: {
+                                                    "lsas": {
+                                                        "missing": {
+                                                            "ospfv2": {
+                                                                "header": {},
+                                                                "body": {
+                                                                    "router": {
+                                                                        "links": {}
+                                                                    }
+                                                                },
+                                                            }
+                                                        },
+                                                        "valid": {
+                                                            "lsa_id": "10.0.0.1",
+                                                            "adv_router": "10.0.0.1",
+                                                            "ospfv2": {
+                                                                "header": {},
+                                                                "body": {
+                                                                    "router": {
+                                                                        "links": {
+                                                                            1: {
+                                                                                "type": "point-to-point",
+                                                                                "topologies": {
+                                                                                    0: {
+                                                                                        "metric": 10
+                                                                                    }
+                                                                                },
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                },
+                                                            },
+                                                        },
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    network_data = {
+        "vrf": {
+            "default": {
+                "address_family": {
+                    "ipv4": {
+                        "instance": {
+                            "1": {
+                                "areas": {
+                                    "0.0.0.0": {
+                                        "database": {
+                                            "lsa_types": {
+                                                2: {
+                                                    "lsas": {
+                                                        "missing": {
+                                                            "ospfv2": {
+                                                                "header": {},
+                                                                "body": {"network": {}},
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    lsdb = gc.from_genie(router_data, network_data, None)
+    assert [r.router_id for r in lsdb.router_lsas] == ["10.0.0.1"]
+    assert lsdb.router_lsas[0].links == []
+    assert lsdb.network_lsas == []
+
+    gj = GenieJunosAdapter.__new__(GenieJunosAdapter)
+    gj._lsas_by_area = lambda raw, name, required: [
+        (
+            "0.0.0.0",
+            [
+                {"lsa-type": "Router", "ospf-router-lsa": {"ospf-link": []}},
+                {
+                    "lsa-type": "Router",
+                    "advertising-router": "10.0.0.1",
+                    "ospf-router-lsa": {
+                        "ospf-link": [{"link-type-name": "PointToPoint", "metric": 10}]
+                    },
+                },
+                {
+                    "lsa-type": "Network",
+                    "ospf-network-lsa": {"attached-router": [None, ""]},
+                },
+                {
+                    "lsa-type": "Network",
+                    "lsa-id": "192.168.1.1",
+                    "advertising-router": "10.0.0.1",
+                    "ospf-network-lsa": {
+                        "address-mask": "255.255.255.0",
+                        "attached-router": [None, "", "10.0.0.1"],
+                    },
+                },
+            ],
+        )
+    ]
+    j_lsdb = gj.parse("r", "n", None)
+    assert [r.router_id for r in j_lsdb.router_lsas] == ["10.0.0.1"]
+    assert j_lsdb.router_lsas[0].links == []
+    assert [n.address for n in j_lsdb.network_lsas] == ["192.168.1.1"]
+    assert j_lsdb.network_lsas[0].attached == ["10.0.0.1"]

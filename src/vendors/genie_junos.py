@@ -36,6 +36,7 @@ from src.vendors.base import (
     parse_seq,
     parse_te_bandwidth_bps,
     role_from_dr,
+    valid_lsa_id,
 )
 
 logger = logging.getLogger(__name__)
@@ -90,24 +91,29 @@ class GenieJunosAdapter(LsdbAdapter):
         lsdb = Lsdb()
         for area, lsas in self._lsas_by_area(raw_router, "router", required=True):
             lsdb.router_lsas.extend(
-                self._router_lsa(area, d) for d in lsas if d.get("lsa-type") == "Router"
+                r
+                for d in lsas
+                if d.get("lsa-type") == "Router"
+                and (r := self._router_lsa(area, d)) is not None
             )
             if (
                 lsdb.router_id is None
             ):  # Junos marks the router's own LSAs ("*" / our-entry)
                 lsdb.router_id = next(
                     (
-                        _clean(d.get("advertising-router"))
+                        valid_lsa_id(_clean(d.get("advertising-router")))
                         for d in lsas
                         if d.get("our-entry")
+                        and valid_lsa_id(_clean(d.get("advertising-router")))
                     ),
                     None,
                 )
         for area, lsas in self._lsas_by_area(raw_network, "network", required=False):
             lsdb.network_lsas.extend(
-                self._network_lsa(area, d)
+                n
                 for d in lsas
                 if d.get("lsa-type") == "Network"
+                and (n := self._network_lsa(area, d)) is not None
             )
         return lsdb
 
@@ -181,10 +187,19 @@ class GenieJunosAdapter(LsdbAdapter):
         return records
 
     # ---------------------------------------------------------------- mapping
-    def _router_lsa(self, area: str, lsa: dict) -> RouterLsa:
+    def _router_lsa(self, area: str, lsa: dict) -> RouterLsa | None:
         bits = _bits(lsa)
+        rid = valid_lsa_id(
+            _clean(lsa.get("advertising-router")) or _clean(lsa.get("lsa-id"))
+        )
+        if not rid:
+            logger.debug(
+                "Skipping Junos router LSA without valid advertising-router/lsa-id in area %s",
+                area,
+            )
+            return None
         router = RouterLsa(
-            router_id=_clean(lsa.get("advertising-router")),
+            router_id=rid,
             area=area,
             seq=parse_seq(lsa.get("sequence-number")),
             age=_int(lsa.get("age")),
@@ -194,6 +209,13 @@ class GenieJunosAdapter(LsdbAdapter):
         for link in as_list((lsa.get("ospf-router-lsa") or {}).get("ospf-link")):
             kind = link_kind(str(link.get("link-type-name", "")))
             if kind is None:
+                continue
+            link_id = valid_lsa_id(_clean(link.get("link-id")))
+            if not link_id:
+                logger.debug(
+                    "Router %s: skipping Junos link without valid link-id",
+                    router.router_id,
+                )
                 continue
             try:
                 metric = int(link.get("metric"))
@@ -205,7 +227,7 @@ class GenieJunosAdapter(LsdbAdapter):
             router.links.append(
                 LinkRecord(
                     kind=kind,
-                    link_id=_clean(link.get("link-id")),
+                    link_id=link_id,
                     metric=metric,
                     link_data=link_data,
                 )
@@ -218,14 +240,27 @@ class GenieJunosAdapter(LsdbAdapter):
         """Parse Junos ``show ospf database opaque-area extensive`` output."""
         return parse_junos_opaque_te_text(raw_opaque)
 
-    def _network_lsa(self, area: str, lsa: dict) -> NetworkLsa:
+    def _network_lsa(self, area: str, lsa: dict) -> NetworkLsa | None:
+        addr = valid_lsa_id(_clean(lsa.get("lsa-id")))
+        if not addr:
+            logger.debug(
+                "Skipping Junos network LSA without valid lsa-id in area %s", area
+            )
+            return None
         body = lsa.get("ospf-network-lsa") or {}
+        attached = [
+            r
+            for r in (
+                valid_lsa_id(_clean(x)) for x in as_list(body.get("attached-router"))
+            )
+            if r
+        ]
         return NetworkLsa(
-            address=_clean(lsa.get("lsa-id")),
-            dr=_clean(lsa.get("advertising-router")),
+            address=addr,
+            dr=valid_lsa_id(_clean(lsa.get("advertising-router"))),
             area=area,
             mask=dotted_mask(body.get("address-mask")),
-            attached=[_clean(r) for r in as_list(body.get("attached-router"))],
+            attached=attached,
             seq=parse_seq(lsa.get("sequence-number")),
             age=_int(lsa.get("age")),
         )

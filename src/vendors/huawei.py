@@ -30,6 +30,7 @@ from src.vendors.base import (
     link_kind,
     normalize_state,
     parse_seq,
+    valid_lsa_id,
 )
 
 logger = logging.getLogger(__name__)
@@ -91,11 +92,19 @@ class HuaweiAdapter(LsdbAdapter):
 
         for lsa in routers:
             if lsa.lsa_type.lower() == "router" and self._wanted(lsa, process_id):
+                rid = valid_lsa_id(lsa.adv or lsa.lsa_id)
+                if not rid:
+                    logger.debug(
+                        "Skipping truncated Huawei router LSA without router/adv ID in area %s",
+                        lsa.area,
+                    )
+                    continue
+                links = [lk for lk in lsa.links if valid_lsa_id(lk.link_id)]
                 lsdb.router_lsas.append(
                     RouterLsa(
-                        router_id=lsa.adv or lsa.lsa_id,
+                        router_id=rid,
                         area=dotted_area(lsa.area),
-                        links=lsa.links,
+                        links=links,
                         seq=lsa.seq,
                         age=lsa.age,
                         abr=lsa.abr,
@@ -104,13 +113,21 @@ class HuaweiAdapter(LsdbAdapter):
                 )
         for lsa in networks:
             if lsa.lsa_type.lower() == "network" and self._wanted(lsa, process_id):
+                addr = valid_lsa_id(lsa.lsa_id)
+                if not addr:
+                    logger.debug(
+                        "Skipping truncated Huawei network LSA without LS ID in area %s",
+                        lsa.area,
+                    )
+                    continue
+                attached = [r for r in (valid_lsa_id(x) for x in lsa.attached) if r]
                 lsdb.network_lsas.append(
                     NetworkLsa(
-                        address=lsa.lsa_id,
-                        dr=lsa.adv,
+                        address=addr,
+                        dr=valid_lsa_id(lsa.adv),
                         area=dotted_area(lsa.area),
                         mask=dotted_mask(lsa.mask),
-                        attached=lsa.attached,
+                        attached=attached,
                         seq=lsa.seq,
                         age=lsa.age,
                     )

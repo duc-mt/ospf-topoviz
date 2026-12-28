@@ -648,3 +648,34 @@ def test_vendor_adapters_canonicalize_numeric_area_ids() -> None:
     }
     genie_lsdb = genie_adapter.from_genie(genie_data, {}, None)
     assert genie_lsdb.router_lsas[0].area == "0.0.0.0"
+
+
+def test_build_topology_skips_malformed_empty_or_none_lsa_ids() -> None:
+    from src.vendors.base import NetworkLsa
+
+    lsdb = Lsdb(
+        router_lsas=[
+            RouterLsa(router_id="", area="0.0.0.0", links=[]),
+            RouterLsa(router_id="None", area="0.0.0.0", links=[]),
+            RouterLsa(
+                router_id="10.0.0.1",
+                area="0.0.0.0",
+                links=[
+                    LinkRecord(kind=KIND_TRANSIT, link_id="", metric=10),
+                    LinkRecord(kind=KIND_P2P, link_id="None", metric=10),
+                ],
+            ),
+        ],
+        network_lsas=[
+            NetworkLsa(
+                address="",
+                dr="10.0.0.1",
+                area="0.0.0.0",
+                mask="255.255.255.0",
+                attached=["", "None", "10.0.0.1"],
+            )
+        ],
+    )
+    topo = OSPFParser.build_topology(lsdb)
+    node_ids = {n["id"] for n in topo["nodes"]}
+    assert node_ids == {"10.0.0.1"}

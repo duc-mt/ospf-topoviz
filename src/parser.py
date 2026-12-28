@@ -39,6 +39,7 @@ from src.vendors.base import (
     dotted_mask,
     is_max_metric_lsa,
     state_severity,
+    valid_lsa_id,
 )
 
 __all__ = ["BaseParser", "OSPFParser", "ParserError", "merge_lsdbs"]
@@ -351,10 +352,16 @@ class OSPFParser(BaseParser):
 
         # Type 1: routers and the links they advertise.
         for lsa in router_lsas:
+            rid = valid_lsa_id(lsa.router_id)
+            if not rid:
+                logger.debug(
+                    "Skipping router LSA with invalid router_id %r", lsa.router_id
+                )
+                continue
             area = _area_key(lsa.area)
-            cls._upsert_node(nodes, lsa.router_id, "router", area, resolved=True)
-            node = nodes[lsa.router_id]
-            described.add((lsa.router_id, area))
+            cls._upsert_node(nodes, rid, "router", area, resolved=True)
+            node = nodes[rid]
+            described.add((rid, area))
             if lsa.abr:
                 node["abr"] = True
             if lsa.asbr:
@@ -368,28 +375,35 @@ class OSPFParser(BaseParser):
                     continue
                 if link.kind == KIND_STUB:
                     cls._note_stub(node, link, area)
-                cls._add_router_link(nodes, edges, lsa.router_id, link, area)
+                cls._add_router_link(nodes, edges, rid, link, area)
 
         # Type 2: transit networks (the DR originates one per segment).
         for lsa in network_lsas:
+            addr = valid_lsa_id(lsa.address)
+            if not addr:
+                logger.debug(
+                    "Skipping network LSA with invalid address %r", lsa.address
+                )
+                continue
             area = _area_key(lsa.area)
             mask = dotted_mask(lsa.mask)
-            net_id = network_node_id(lsa.address)
+            net_id = network_node_id(addr)
             cls._upsert_node(
                 nodes,
                 net_id,
                 "network",
                 area,
                 resolved=True,
-                address=lsa.address,
-                dr=lsa.dr,
+                address=addr,
+                dr=valid_lsa_id(lsa.dr),
                 mask=mask,
-                prefix=cls._prefix(lsa.address, mask),
+                prefix=cls._prefix(addr, mask),
             )
             described.add((net_id, area))
             cls._note_age(nodes[net_id], lsa.age)
-            for attached in lsa.attached:
-                if (attached, area) in dead_routers:
+            for raw_attached in lsa.attached:
+                attached = valid_lsa_id(raw_attached)
+                if not attached or (attached, area) in dead_routers:
                     continue
                 cls._upsert_node(nodes, attached, "router", area)
                 cls._add_edge(edges, net_id, attached, 0, "attachment", area)
@@ -597,6 +611,9 @@ class OSPFParser(BaseParser):
         for lsa in lsdb.router_lsas:
             if not expiring(lsa):
                 continue
+            rid = valid_lsa_id(lsa.router_id)
+            if not rid:
+                continue
             area = _area_key(lsa.area)
             prefixes = sorted(
                 {
@@ -609,28 +626,31 @@ class OSPFParser(BaseParser):
             left_out.append(
                 {
                     "type": "router",
-                    "id": lsa.router_id,
+                    "id": rid,
                     "area": area,
                     "age": lsa.age,
                     "prefixes": prefixes,
                 }
             )
-            key = (lsa.router_id, area)
+            key = (rid, area)
             if key not in live_routers:
                 dead_routers.add(key)
         for lsa in lsdb.network_lsas:
             if not expiring(lsa):
                 continue
+            addr = valid_lsa_id(lsa.address)
+            if not addr:
+                continue
             area = _area_key(lsa.area)
-            key = (network_node_id(lsa.address), area)
-            prefix = cls._prefix(lsa.address, dotted_mask(lsa.mask))
+            key = (network_node_id(addr), area)
+            prefix = cls._prefix(addr, dotted_mask(lsa.mask))
             left_out.append(
                 {
                     "type": "network",
                     "id": key[0],
                     "area": area,
                     "age": lsa.age,
-                    "dr": lsa.dr,
+                    "dr": valid_lsa_id(lsa.dr),
                     "prefixes": [prefix] if prefix else [],
                 }
             )
@@ -848,21 +868,30 @@ class OSPFParser(BaseParser):
         """Translate one Type 1 link into a node (if needed) and a directed edge."""
         if link.kind == KIND_STUB or link.kind not in _EDGE_TYPE:
             return
-        if link.metric is None:
-            logger.warning(
-                "Router %s: %s link %s has no usable metric; skipped",
+        link_id = valid_lsa_id(link.link_id)
+        if not link_id:
+            logger.debug(
+                "Router %s: %s link has invalid link_id %r; skipped",
                 router_id,
                 link.kind,
                 link.link_id,
             )
             return
+        if link.metric is None:
+            logger.warning(
+                "Router %s: %s link %s has no usable metric; skipped",
+                router_id,
+                link.kind,
+                link_id,
+            )
+            return
         if link.kind == KIND_TRANSIT:
             # link_id is the DR's interface address -> the network node.
-            target = network_node_id(link.link_id)
-            cls._upsert_node(nodes, target, "network", area, address=link.link_id)
+            target = network_node_id(link_id)
+            cls._upsert_node(nodes, target, "network", area, address=link_id)
         else:
             # link_id is the neighbor's router ID.
-            target = link.link_id
+            target = link_id
             cls._upsert_node(nodes, target, "router", area)
         cls._add_edge(
             edges,
