@@ -132,3 +132,130 @@ class NotifierDispatcher:
                 exporter.export_events(events)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Exporter %s failed: %s", name, exc)
+
+
+def _finding_severity(finding: Any) -> str:
+    """Safely extract severity string from finding dict or object."""
+    if isinstance(finding, dict):
+        return str(finding.get("severity") or "").strip().lower()
+    return str(getattr(finding, "severity", "") or "").strip().lower()
+
+
+def _finding_text(finding: Any) -> str:
+    """Safely extract message or title from finding dict or object."""
+    if isinstance(finding, dict):
+        return str(
+            finding.get("message")
+            or finding.get("title")
+            or finding.get("kind")
+            or str(finding)
+        )
+    return str(
+        getattr(finding, "message", None)
+        or getattr(finding, "title", None)
+        or str(finding)
+    )
+
+
+def dispatch_topology_alerts(
+    dispatcher: NotifierDispatcher,
+    diff: Any,
+    graph: Any,
+    *,
+    image_path: str | None = None,
+    events: Sequence[TopologyEvent] = (),
+    send_in_sync_heartbeat: bool = True,
+) -> None:
+    """Export accepted events and dispatch topology diff/anomaly/guard alerts via ``dispatcher``."""
+    if events and diff.baseline_updated:
+        dispatcher.export_events(events)
+
+    if not dispatcher.has_alert_sinks():
+        return
+
+    changes = []
+    if diff.added_nodes:
+        changes.append(f"Added nodes: {len(diff.added_nodes)}")
+    if diff.removed_nodes:
+        changes.append(f"Removed nodes: {len(diff.removed_nodes)}")
+    if diff.added_edges:
+        changes.append(f"Added links: {len(diff.added_edges)}")
+    if diff.removed_edges:
+        changes.append(f"Removed links: {len(diff.removed_edges)}")
+    if diff.changed_metrics:
+        changes.append(f"Changed metrics: {len(diff.changed_metrics)}")
+    changed_flags = getattr(diff, "changed_node_flags", None) or []
+    if changed_flags:
+        changes.append(f"Changed flags: {len(changed_flags)}")
+    changed_prefixes = getattr(diff, "changed_prefixes", None) or []
+    if changed_prefixes:
+        changes.append(f"Changed prefixes: {len(changed_prefixes)}")
+    changed_te = getattr(diff, "changed_te", None) or []
+    if changed_te:
+        changes.append(f"Changed TE: {len(changed_te)}")
+
+    findings = diff.findings or []
+    critical_findings = [f for f in findings if _finding_severity(f) == "critical"]
+    warning_findings = [f for f in findings if _finding_severity(f) == "warning"]
+    has_anomalies = bool(critical_findings or warning_findings)
+
+    guard_tripped = bool(diff.suspect_reasons) and not diff.baseline_updated
+    if changes or has_anomalies or guard_tripped:
+        level = "critical" if (critical_findings or guard_tripped) else "warning"
+        title = (
+            "OSPF Topology Anomaly Detected"
+            if has_anomalies
+            else "OSPF Topology Changed"
+        )
+
+        summary_lines = []
+        if guard_tripped:
+            summary_lines.append("⚠️ Baseline NOT updated (guard threshold tripped)")
+        if changes:
+            summary_lines.append("Topology diff: " + ", ".join(changes))
+        if critical_findings:
+            summary_lines.append(f"Critical findings ({len(critical_findings)}):")
+            for f in critical_findings[:3]:
+                summary_lines.append(f" - {_finding_text(f)}")
+        if warning_findings:
+            summary_lines.append(f"Warnings ({len(warning_findings)}):")
+            for f in warning_findings[:3]:
+                summary_lines.append(f" - {_finding_text(f)}")
+
+        message = "\n".join(summary_lines) or title
+        metadata = {
+            "target": "OSPF Backbone",
+            "hint": "Check OSPF TopoViz explorer HTML for complete details.",
+        }
+
+        dispatcher.dispatch_alert(
+            title=title,
+            message=message,
+            level=level,
+            attachment_path=image_path,
+            metadata=metadata,
+            events=events,
+        )
+    elif send_in_sync_heartbeat:
+        if hasattr(graph, "number_of_nodes") and hasattr(graph, "number_of_edges"):
+            node_count = graph.number_of_nodes()
+            edge_count = graph.number_of_edges()
+        elif isinstance(graph, dict):
+            node_count = len(graph.get("nodes", []))
+            edge_count = len(graph.get("edges", []))
+        else:
+            node_count = len(getattr(graph, "nodes", []))
+            edge_count = len(getattr(graph, "edges", []))
+        dispatcher.dispatch_alert(
+            title="OSPF Topology In Sync",
+            message=(
+                f"OSPF topology verified: {node_count} router(s), "
+                f"{edge_count} link(s) active. Baseline in sync, 0 anomalies."
+            ),
+            level="info",
+            metadata={
+                "target": "OSPF Backbone",
+                "hint": "Topology diagram and baseline snapshot updated.",
+            },
+            events=events,
+        )

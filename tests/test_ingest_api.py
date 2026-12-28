@@ -282,3 +282,147 @@ def test_passive_exporter_legitimate_http_push_succeeds_on_loopback_and_with_tok
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
+
+
+def test_ingest_disabled_in_settings_returns_403(tmp_path) -> None:
+    app = WebApp(
+        tmp_path / "data",
+        tmp_path / "topology.html",
+        settings={"realtime": {"ingest": {"enabled": False}}},
+    )
+    resp = app.handle(
+        "POST",
+        "/api/ingest/lsdb",
+        body=json.dumps(_sample_ingest_payload()).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    assert resp.status == 403
+    assert app.current_graph() is None
+
+
+def test_ingest_honors_token_env_and_debounce_from_settings(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setenv("CUSTOM_INGEST_TOK", "tok-custom-99")
+    app = WebApp(
+        tmp_path / "data",
+        tmp_path / "topology.html",
+        settings={
+            "realtime": {
+                "ingest": {
+                    "enabled": True,
+                    "token_env": "CUSTOM_INGEST_TOK",
+                    "debounce_seconds": 0.1,
+                }
+            }
+        },
+    )
+    body = json.dumps(_sample_ingest_payload(metric=10)).encode("utf-8")
+    assert (
+        app.handle(
+            "POST",
+            "/api/ingest/lsdb",
+            body=body,
+            headers={"Content-Type": "application/json"},
+        ).status
+        == 401
+    )
+    for m in (10, 20, 30):
+        resp = app.handle(
+            "POST",
+            "/api/ingest/lsdb",
+            body=json.dumps(_sample_ingest_payload(metric=m)).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": "Bearer tok-custom-99",
+            },
+        )
+        assert resp.status == 202
+    assert app.ingest.wait(timeout=3.0)
+    assert app.history.count() == 1
+    g = app.current_graph()
+    assert g is not None and g.edges["10.0.0.1", "10.0.0.2"]["metric"] == 30
+
+
+def test_ingest_dispatches_alerts_exports_events_and_renders_html(tmp_path) -> None:
+    from unittest.mock import MagicMock
+
+    dispatcher = MagicMock()
+    dispatcher.has_alert_sinks.return_value = True
+    output_html = tmp_path / "topology.html"
+    app = WebApp(
+        tmp_path / "data",
+        output_html,
+        dispatcher=dispatcher,
+    )
+    # 1. Baseline ingest creates HTML
+    r1 = app.handle(
+        "POST",
+        "/api/ingest/lsdb",
+        body=json.dumps(_sample_ingest_payload(metric=10)).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    assert r1.status == 200
+    assert output_html.exists() and output_html.stat().st_size > 0
+
+    # 2. Metric change triggers export_events + dispatch_alert
+    r2 = app.handle(
+        "POST",
+        "/api/ingest/lsdb",
+        body=json.dumps(_sample_ingest_payload(metric=75)).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    assert r2.status == 200
+    assert dispatcher.export_events.called
+    exported = dispatcher.export_events.call_args[0][0]
+    assert any(ev.event_type == "link_cost_changed" for ev in exported)
+    assert dispatcher.dispatch_alert.called
+    assert "Changed metrics: 1" in dispatcher.dispatch_alert.call_args.kwargs["message"]
+
+    # 3. Guard-rejected run (node retention drop from 4 -> 2) dispatches critical guard alert
+    four_router_payload = {
+        "source": "bgpls-or-sidecar",
+        "lsdb": {
+            "router_lsas": [
+                {
+                    "router_id": f"10.0.0.{i}",
+                    "area": "0.0.0.0",
+                    "links": [
+                        {
+                            "kind": "p2p",
+                            "link_id": f"10.0.0.{1 if i == 4 else i + 1}",
+                            "metric": 10,
+                            "link_data": f"10.0.{i}.1",
+                        },
+                        {
+                            "kind": "p2p",
+                            "link_id": f"10.0.0.{4 if i == 1 else i - 1}",
+                            "metric": 10,
+                            "link_data": f"10.0.{i}.2",
+                        },
+                    ],
+                }
+                for i in range(1, 5)
+            ],
+            "network_lsas": [],
+        },
+    }
+    app.handle(
+        "POST",
+        "/api/ingest/lsdb",
+        body=json.dumps(four_router_payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    dispatcher.dispatch_alert.reset_mock()
+    app.handle(
+        "POST",
+        "/api/ingest/lsdb",
+        body=json.dumps(_sample_ingest_payload(metric=10)).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    assert dispatcher.dispatch_alert.called
+    assert dispatcher.dispatch_alert.call_args.kwargs["level"] == "critical"
+    assert (
+        "guard threshold tripped"
+        in dispatcher.dispatch_alert.call_args.kwargs["message"]
+    )
