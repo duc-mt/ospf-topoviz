@@ -204,3 +204,161 @@ def test_telegram_notifier_rate_limit_429_retry(base_config: TelegramConfig) -> 
         ok = notifier.send_alert("Retry Test", "429 test", level="critical")
         assert ok is True
         mock_sleep.assert_called_once_with(1)
+
+
+def _extract_multipart_field(body: bytes, name: str) -> str:
+    text = body.decode("utf-8", errors="replace")
+    marker = f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+    start = text.index(marker) + len(marker)
+    end = text.index("\r\n--", start)
+    return text[start:end]
+
+
+def _assert_valid_telegram_html(text: str) -> None:
+    import re
+    from html.parser import HTMLParser
+
+    # No dangling or sliced HTML entities
+    assert not re.search(r"&[a-zA-Z0-9#]*$", text), (
+        f"dangling entity in: {text[-40:]!r}"
+    )
+    bad_amp = re.findall(r"&(?!(?:amp|lt|gt|quot|#x27|#\d+);)", text)
+    assert not bad_amp, f"bare/invalid ampersand(s) in HTML: {bad_amp!r}"
+
+    stack: list[str] = []
+
+    class Checker(HTMLParser):
+        def handle_starttag(
+            self, tag: str, attrs: list[tuple[str, str | None]]
+        ) -> None:
+            stack.append(tag)
+
+        def handle_endtag(self, tag: str) -> None:
+            assert stack and stack[-1] == tag, f"mismatched tag </{tag}> with {stack}"
+            stack.pop()
+
+    parser = Checker(convert_charrefs=False)
+    parser.feed(text)
+    parser.close()
+    assert stack == [], f"unclosed HTML tag(s): {stack}"
+
+
+def test_telegram_caption_truncation_preserves_valid_html_and_length_limit(
+    base_config: TelegramConfig, tmp_path: Path
+) -> None:
+    notifier = TelegramNotifier(base_config)
+    img_file = tmp_path / "topology.png"
+    img_file.write_bytes(b"\x89PNG\r\n\x1a\nfakeimagecontent")
+    long_message = '<router & "link"> ' * 90
+
+    with patch.object(notifier, "_http_request", return_value={"ok": True}) as mock_req:
+        ok = notifier.send_alert(
+            title="Topology Update",
+            message=long_message,
+            level="warning",
+            attachment_path=str(img_file),
+            metadata={"target": "core-1", "footer": "Check explorer"},
+        )
+    assert ok is True
+    assert mock_req.call_args.args[0] == "sendPhoto"
+    caption = _extract_multipart_field(mock_req.call_args.kwargs["data"], "caption")
+    assert len(caption) <= 1024
+    assert "... [truncated]" in caption
+    _assert_valid_telegram_html(caption)
+
+
+def test_telegram_long_text_overflow_caption_is_valid_html_under_1024(
+    base_config: TelegramConfig,
+) -> None:
+    notifier = TelegramNotifier(base_config)
+    long_message = '<edge & "node"> ' * 350
+
+    with patch.object(notifier, "_http_request", return_value={"ok": True}) as mock_req:
+        ok = notifier.send_alert(
+            title="Massive Alert",
+            message=long_message,
+            level="critical",
+            metadata={"target": "backbone", "footer": "Full HTML attached"},
+        )
+    assert ok is True
+    assert mock_req.call_args.args[0] == "sendDocument"
+    caption = _extract_multipart_field(mock_req.call_args.kwargs["data"], "caption")
+    assert len(caption) <= 1024
+    _assert_valid_telegram_html(caption)
+
+
+def test_telegram_cooldown_does_not_suppress_distinct_outages_with_same_title(
+    base_config: TelegramConfig,
+) -> None:
+    notifier = TelegramNotifier(base_config)
+    with patch.object(notifier, "_http_request", return_value={"ok": True}) as mock_req:
+        assert (
+            notifier.send_alert(
+                "OSPF Topology Anomaly Detected",
+                "Adjacency down with 10.0.0.2",
+                level="critical",
+            )
+            is True
+        )
+        assert (
+            notifier.send_alert(
+                "OSPF Topology Anomaly Detected",
+                "Adjacency down with 10.0.0.3",
+                level="critical",
+            )
+            is True
+        )
+        assert (
+            notifier.send_alert(
+                "OSPF Topology Anomaly Detected",
+                "Adjacency down with 10.0.0.2",
+                level="critical",
+            )
+            is False
+        )
+        assert mock_req.call_count == 2
+
+
+def test_telegram_cooldown_not_stamped_on_delivery_failure(
+    base_config: TelegramConfig,
+) -> None:
+    notifier = TelegramNotifier(base_config)
+    with patch.object(notifier, "_http_request", side_effect=[None, {"ok": True}]):
+        assert (
+            notifier.send_alert("Flap Event", "Neighbor down", level="critical")
+            is False
+        )
+        assert (
+            notifier.send_alert("Flap Event", "Neighbor down", level="critical") is True
+        )
+
+
+def test_telegram_cooldown_persists_across_instances(tmp_path: Path) -> None:
+    state_file = tmp_path / ".telegram_cooldown.json"
+    cfg = TelegramConfig(
+        enabled=True,
+        bot_token="123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11",
+        chat_id="987654321",
+        min_severity="warning",
+        cooldown_seconds=300,
+        cooldown_state_path=state_file,
+    )
+    first = TelegramNotifier(cfg)
+    with patch.object(first, "_http_request", return_value={"ok": True}):
+        assert (
+            first.send_alert("Flap Event", "Neighbor 10.0.0.2 down", level="critical")
+            is True
+        )
+
+    second = TelegramNotifier(cfg)
+    with patch.object(second, "_http_request", return_value={"ok": True}) as mock_req:
+        assert (
+            second.send_alert("Flap Event", "Neighbor 10.0.0.2 down", level="critical")
+            is False
+        )
+        assert not mock_req.called
+        assert (
+            second.send_alert("Flap Event", "Neighbor 10.0.0.3 down", level="critical")
+            is True
+        )
+        assert mock_req.call_count == 1

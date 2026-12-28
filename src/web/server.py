@@ -346,7 +346,7 @@ class WebApp:
             notifier is not None or self.settings.get("alerting")
         ):
             dispatcher = NotifierDispatcher.from_settings(
-                self.settings, telegram=notifier
+                self.settings, telegram=notifier, state_dir=self.data_dir
             )
 
         self.ingest = IngestCoordinator(

@@ -567,15 +567,19 @@ def build_telegram_notifier(settings: dict | None = None) -> TelegramNotifier:
     settings = settings or {}
     alerting_cfg = settings.get("alerting") or {}
     telegram_cfg_dict = (
-        alerting_cfg.get("telegram") if isinstance(alerting_cfg, dict) else {}
+        dict(alerting_cfg.get("telegram") or {})
+        if isinstance(alerting_cfg, dict)
+        and isinstance(alerting_cfg.get("telegram"), dict)
+        else {}
     )
-    if not isinstance(telegram_cfg_dict, dict):
-        telegram_cfg_dict = {}
 
     if isinstance(alerting_cfg, dict):
         for key in ("enabled", "min_severity", "cooldown_seconds"):
             if key in alerting_cfg and key not in telegram_cfg_dict:
                 telegram_cfg_dict[key] = alerting_cfg[key]
+
+    if not telegram_cfg_dict.get("cooldown_state_path"):
+        telegram_cfg_dict["cooldown_state_path"] = DATA_DIR / ".telegram_cooldown.json"
 
     config = TelegramConfig.from_dict(telegram_cfg_dict)
     return TelegramNotifier(config)

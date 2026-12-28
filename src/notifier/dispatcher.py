@@ -33,6 +33,8 @@ class NotifierDispatcher:
         cls,
         settings: dict[str, Any] | None,
         telegram: TelegramNotifier | None = None,
+        *,
+        state_dir: Any = None,
     ) -> NotifierDispatcher:
         """Build all configured notifiers and exporters from ``settings["alerting"]``."""
         settings = settings or {}
@@ -49,6 +51,12 @@ class NotifierDispatcher:
             for key in ("enabled", "min_severity", "cooldown_seconds"):
                 if key in alerting and key not in tg_dict:
                     tg_dict[key] = alerting[key]
+            if state_dir is not None and not tg_dict.get("cooldown_state_path"):
+                from pathlib import Path
+
+                tg_dict["cooldown_state_path"] = (
+                    Path(state_dir) / ".telegram_cooldown.json"
+                )
             telegram = TelegramNotifier(TelegramConfig.from_dict(tg_dict))
 
         webhooks: list[WebhookNotifier] = []

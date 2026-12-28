@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import html
 import io
@@ -9,6 +10,7 @@ import json
 import logging
 import mimetypes
 import os
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -43,6 +45,7 @@ class TelegramConfig:
     silent: bool = False
     send_image: bool = True
     proxy: str | None = None
+    cooldown_state_path: str | Path | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> TelegramConfig:
@@ -112,6 +115,15 @@ class TelegramConfig:
         proxy_val = _env_or_val("TELEGRAM_PROXY_URL", data.get("proxy"))
         proxy = str(proxy_val).strip() if proxy_val else None
 
+        cooldown_path_val = _env_or_val(
+            "TELEGRAM_COOLDOWN_STATE_PATH", data.get("cooldown_state_path")
+        )
+        cooldown_state_path: Path | None = (
+            Path(str(cooldown_path_val).strip())
+            if cooldown_path_val and str(cooldown_path_val).strip()
+            else None
+        )
+
         return cls(
             enabled=enabled,
             bot_token=bot_token,
@@ -122,6 +134,7 @@ class TelegramConfig:
             silent=silent,
             send_image=send_image,
             proxy=proxy,
+            cooldown_state_path=cooldown_state_path,
         )
 
 
@@ -131,6 +144,7 @@ class TelegramNotifier(BaseNotifier):
     def __init__(self, config: TelegramConfig | None = None) -> None:
         self.config = config or TelegramConfig()
         self._cooldown_cache: dict[str, float] = {}
+        self._cooldown_lock = threading.Lock()
 
     def _mask_token(self, token: str) -> str:
         if not token:
@@ -139,22 +153,94 @@ class TelegramNotifier(BaseNotifier):
             return "***"
         return f"{token[:4]}...{token[-4:]}"
 
-    def _is_rate_limited(self, level: str, title: str) -> bool:
-        if self.config.cooldown_seconds <= 0:
+    @staticmethod
+    def _extract_target(metadata: dict[str, Any] | None) -> str:
+        if metadata:
+            for key in ("target", "device", "router"):
+                if key in metadata:
+                    return str(metadata[key])
+        return "N/A"
+
+    def _cooldown_key(
+        self,
+        level: str,
+        title: str,
+        message: str,
+        metadata: dict[str, Any] | None = None,
+    ) -> str:
+        if metadata and metadata.get("cooldown_key"):
+            sig = f"{level.lower()}:{title}:{metadata['cooldown_key']}"
+        else:
+            target = self._extract_target(metadata)
+            sig = f"{level.lower()}:{title}:{target}:{message}"
+        return hashlib.sha256(sig.encode("utf-8")).hexdigest()
+
+    def _load_persisted_cooldowns(self, path: Path) -> dict[str, float]:
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        result: dict[str, float] = {}
+        for k, v in raw.items():
+            if isinstance(k, str) and isinstance(v, (int, float)):
+                result[k] = float(v)
+        return result
+
+    def _save_persisted_cooldowns(self, path: Path, entries: dict[str, float]) -> None:
+        tmp = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps(entries, sort_keys=True), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError as exc:
+            logger.debug("Could not persist Telegram cooldown state: %s", exc)
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
+
+    def _is_rate_limited(self, key: str) -> bool:
+        cooldown = self.config.cooldown_seconds
+        if cooldown <= 0:
             return False
-        fingerprint = hashlib.md5(f"{level}:{title}".encode()).hexdigest()
-        now = time.time()
-        last_sent = self._cooldown_cache.get(fingerprint)
-        if last_sent and (now - last_sent) < self.config.cooldown_seconds:
-            return True
-        self._cooldown_cache[fingerprint] = now
-        # Periodic cleanup of old cache entries
-        if len(self._cooldown_cache) > 256:
-            expiry = now - self.config.cooldown_seconds
-            self._cooldown_cache = {
-                k: v for k, v in self._cooldown_cache.items() if v >= expiry
-            }
+        now_mono = time.monotonic()
+        with self._cooldown_lock:
+            last_sent = self._cooldown_cache.get(key)
+            if last_sent is not None and (now_mono - last_sent) < cooldown:
+                return True
+            if self.config.cooldown_state_path is not None:
+                path = Path(self.config.cooldown_state_path)
+                persisted = self._load_persisted_cooldowns(path)
+                saved_epoch = persisted.get(key)
+                if saved_epoch is not None:
+                    remaining = cooldown - (time.time() - saved_epoch)
+                    if 0 < remaining <= cooldown:
+                        self._cooldown_cache[key] = now_mono - (cooldown - remaining)
+                        return True
         return False
+
+    def _record_sent(self, key: str) -> None:
+        cooldown = self.config.cooldown_seconds
+        if cooldown <= 0:
+            return
+        now_mono = time.monotonic()
+        now_wall = time.time()
+        with self._cooldown_lock:
+            self._cooldown_cache[key] = now_mono
+            if len(self._cooldown_cache) > 256:
+                expiry_mono = now_mono - cooldown
+                self._cooldown_cache = {
+                    k: v for k, v in self._cooldown_cache.items() if v >= expiry_mono
+                }
+            if self.config.cooldown_state_path is not None:
+                path = Path(self.config.cooldown_state_path)
+                persisted = self._load_persisted_cooldowns(path)
+                expiry_wall = now_wall - cooldown
+                persisted = {
+                    k: v for k, v in persisted.items() if expiry_wall <= v <= now_wall
+                }
+                persisted[key] = now_wall
+                self._save_persisted_cooldowns(path, persisted)
 
     def _build_html_text(
         self,
@@ -166,16 +252,8 @@ class TelegramNotifier(BaseNotifier):
         icon = SEVERITY_ICONS.get(level.lower(), "ℹ️ [EVENT]")
         now_str = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
 
-        target = "N/A"
-        footer = None
-        if metadata:
-            if "target" in metadata:
-                target = str(metadata["target"])
-            elif "device" in metadata:
-                target = str(metadata["device"])
-            elif "router" in metadata:
-                target = str(metadata["router"])
-            footer = metadata.get("footer") or metadata.get("hint")
+        target = self._extract_target(metadata)
+        footer = (metadata.get("footer") or metadata.get("hint")) if metadata else None
 
         lines = [
             f"<b>{icon} {html.escape(title)}</b>",
@@ -190,6 +268,102 @@ class TelegramNotifier(BaseNotifier):
             lines.append(f"<i>{html.escape(str(footer))}</i>")
 
         return "\n".join(lines)
+
+    def _build_bounded_html_text(
+        self,
+        title: str,
+        message: str,
+        level: str,
+        metadata: dict[str, Any] | None = None,
+        *,
+        max_length: int = 1024,
+        overflow_note: str = "",
+    ) -> str:
+        """Build Telegram HTML truncated on plain text so tags and entities are never sliced."""
+        full = self._build_html_text(title, message, level, metadata) + overflow_note
+        if len(full) <= max_length:
+            return full
+
+        suffix = "... [truncated]"
+        meta_copy = dict(metadata) if metadata else None
+
+        def _fit_message(cur_meta: dict[str, Any] | None, suf: str) -> str | None:
+            empty = self._build_html_text(title, suf, level, cur_meta) + overflow_note
+            if len(empty) > max_length:
+                return None
+            lo, hi = 0, len(message)
+            best = empty
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                cand = (
+                    self._build_html_text(title, message[:mid] + suf, level, cur_meta)
+                    + overflow_note
+                )
+                if len(cand) <= max_length:
+                    best = cand
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            return best
+
+        fitted = _fit_message(meta_copy, suffix)
+        if fitted is not None:
+            return fitted
+
+        if meta_copy:
+            meta_copy.pop("footer", None)
+            meta_copy.pop("hint", None)
+            fitted = _fit_message(meta_copy, suffix)
+            if fitted is not None:
+                return fitted
+
+        # Fall back to truncating target and title before HTML escaping.
+        cur_target = self._extract_target(meta_copy)
+        cur_title = title
+        for _ in range(2):
+            lo, hi = 0, len(cur_target)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                cand = (
+                    self._build_html_text(
+                        cur_title, "", level, {"target": cur_target[:mid]}
+                    )
+                    + overflow_note
+                )
+                if len(cand) <= max_length:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            cur_target = cur_target[:lo]
+            if (
+                len(
+                    self._build_html_text(cur_title, "", level, {"target": cur_target})
+                    + overflow_note
+                )
+                <= max_length
+            ):
+                return (
+                    self._build_html_text(cur_title, "", level, {"target": cur_target})
+                    + overflow_note
+                )
+            lo, hi = 0, len(cur_title)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                cand = (
+                    self._build_html_text(
+                        cur_title[:mid], "", level, {"target": cur_target}
+                    )
+                    + overflow_note
+                )
+                if len(cand) <= max_length:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            cur_title = cur_title[:lo]
+        return (
+            self._build_html_text(cur_title, "", level, {"target": cur_target})
+            + overflow_note
+        )
 
     def _get_opener(self) -> urllib.request.OpenerDirector:
         handlers: list[urllib.request.BaseHandler] = []
@@ -356,7 +530,8 @@ class TelegramNotifier(BaseNotifier):
             return False
 
         # Cooldown filter
-        if self._is_rate_limited(level, title):
+        cooldown_key = self._cooldown_key(level, title, message, metadata)
+        if self._is_rate_limited(cooldown_key):
             logger.debug(
                 "Alert '%s' suppressed due to cooldown (%d s)",
                 title,
@@ -379,6 +554,7 @@ class TelegramNotifier(BaseNotifier):
                         attachment_path,
                     )
 
+            sent = False
             if valid_attachment:
                 mime, _ = mimetypes.guess_type(str(valid_attachment))
                 mime = mime or "application/octet-stream"
@@ -392,12 +568,11 @@ class TelegramNotifier(BaseNotifier):
                     ".jpeg",
                 )
 
+                caption = self._build_bounded_html_text(
+                    title, message, level, metadata, max_length=1024
+                )
                 if is_image and self.config.send_image:
-                    # Photo caption limit is 1024 chars
-                    caption = formatted_html
-                    if len(caption) > 1024:
-                        caption = caption[:1000] + "... [truncated]"
-                    return self._send_file(
+                    sent = self._send_file(
                         endpoint="sendPhoto",
                         file_field="photo",
                         file_name=valid_attachment.name,
@@ -405,29 +580,28 @@ class TelegramNotifier(BaseNotifier):
                         mime_type=mime,
                         caption=caption,
                     )
-
-                # Non-image document or image when send_image is False
-                caption = formatted_html
-                if len(caption) > 1024:
-                    caption = caption[:1000] + "... [truncated]"
-                return self._send_file(
-                    endpoint="sendDocument",
-                    file_field="document",
-                    file_name=valid_attachment.name,
-                    file_bytes=file_bytes,
-                    mime_type=mime,
-                    caption=caption,
-                )
-
-            # Plain text delivery
-            # If formatted_html exceeds 4096 chars, upload as document
-            if len(formatted_html) > 4096:
+                else:
+                    # Non-image document or image when send_image is False
+                    sent = self._send_file(
+                        endpoint="sendDocument",
+                        file_field="document",
+                        file_name=valid_attachment.name,
+                        file_bytes=file_bytes,
+                        mime_type=mime,
+                        caption=caption,
+                    )
+            elif len(formatted_html) > 4096:
+                # Plain text exceeding 4096 chars: upload full HTML as document
                 doc_bytes = formatted_html.encode("utf-8")
-                truncated_caption = (
-                    formatted_html[:1000]
-                    + "\n\n<i>[Alert text exceeded 4096 chars; full log attached]</i>"
+                truncated_caption = self._build_bounded_html_text(
+                    title,
+                    message,
+                    level,
+                    metadata,
+                    max_length=1024,
+                    overflow_note="\n\n<i>[Alert text exceeded 4096 chars; full log attached]</i>",
                 )
-                return self._send_file(
+                sent = self._send_file(
                     endpoint="sendDocument",
                     file_field="document",
                     file_name="alert_details.html",
@@ -435,8 +609,12 @@ class TelegramNotifier(BaseNotifier):
                     mime_type="text/html",
                     caption=truncated_caption,
                 )
+            else:
+                sent = self._send_text(formatted_html)
 
-            return self._send_text(formatted_html)
+            if sent:
+                self._record_sent(cooldown_key)
+            return sent
 
         except Exception as exc:  # noqa: BLE001
             logger.warning("Failed to dispatch Telegram alert safely: %s", exc)
