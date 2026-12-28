@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from src.events import TopologyEvent
-from src.notifier.base import BaseNotifier
+from src.notifier.base import BaseNotifier, parse_bool
 from src.notifier.telegram import SEVERITY_LEVELS
 
 logger = logging.getLogger("ospf_tracker.notifier.webhook")
@@ -46,7 +46,7 @@ class WebhookConfig:
             sev = "warning"
         return cls(
             name=str(data.get("name") or "webhook"),
-            enabled=bool(data.get("enabled", False)),
+            enabled=parse_bool(data.get("enabled"), False),
             url=url,
             format=fmt,
             min_severity=sev,

@@ -564,19 +564,25 @@ def combined_source(result: PollResult) -> RawLSDB:
 
 def build_telegram_notifier(settings: dict | None = None) -> TelegramNotifier:
     """Build a TelegramNotifier instance from settings with env overrides."""
+    from src.notifier.base import alerting_master_disabled
+
     settings = settings or {}
     alerting_cfg = settings.get("alerting") or {}
+    if not isinstance(alerting_cfg, dict):
+        alerting_cfg = {}
     telegram_cfg_dict = (
         dict(alerting_cfg.get("telegram") or {})
-        if isinstance(alerting_cfg, dict)
-        and isinstance(alerting_cfg.get("telegram"), dict)
+        if isinstance(alerting_cfg.get("telegram"), dict)
         else {}
     )
 
-    if isinstance(alerting_cfg, dict):
-        for key in ("enabled", "min_severity", "cooldown_seconds"):
-            if key in alerting_cfg and key not in telegram_cfg_dict:
-                telegram_cfg_dict[key] = alerting_cfg[key]
+    for key in ("min_severity", "cooldown_seconds"):
+        if key in alerting_cfg and key not in telegram_cfg_dict:
+            telegram_cfg_dict[key] = alerting_cfg[key]
+    if alerting_master_disabled(alerting_cfg):
+        telegram_cfg_dict["enabled"] = False
+    elif "enabled" in alerting_cfg and "enabled" not in telegram_cfg_dict:
+        telegram_cfg_dict["enabled"] = alerting_cfg["enabled"]
 
     if not telegram_cfg_dict.get("cooldown_state_path"):
         telegram_cfg_dict["cooldown_state_path"] = DATA_DIR / ".telegram_cooldown.json"

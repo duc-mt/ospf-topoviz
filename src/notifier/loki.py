@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from src.events import TopologyEvent
+from src.notifier.base import parse_bool
 
 logger = logging.getLogger("ospf_tracker.notifier.loki")
 
@@ -36,7 +37,7 @@ class LokiConfig:
             data.get("url") or os.environ.get("OSPF_MONITOR_LOKI_URL") or ""
         ).strip()
         return cls(
-            enabled=bool(data.get("enabled", False)),
+            enabled=parse_bool(data.get("enabled"), False),
             url=url,
             job=str(data.get("job") or "ospf-topoviz"),
             asn=str(data.get("asn") or "0"),

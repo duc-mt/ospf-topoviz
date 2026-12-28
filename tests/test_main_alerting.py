@@ -590,3 +590,33 @@ def test_main_crash_and_abort_dispatch_to_webhooks_via_dispatcher(
     assert sent[0]["level"] == "critical"
     assert sent[1]["title"] == "OSPF Pipeline Crash"
     assert sent[1]["level"] == "critical"
+
+
+def test_build_telegram_notifier_respects_master_toggle_and_does_not_mutate_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from copy import deepcopy
+
+    monkeypatch.delenv("TELEGRAM_ENABLED", raising=False)
+    settings = {
+        "alerting": {
+            "enabled": False,
+            "min_severity": "critical",
+            "cooldown_seconds": 60,
+            "telegram": {"enabled": True, "bot_token": "t", "chat_id": "1"},
+        }
+    }
+    original = deepcopy(settings)
+    tg = cli.build_telegram_notifier(settings)
+    assert tg.config.enabled is False
+    assert settings == original
+
+    settings2 = {
+        "alerting": {
+            "enabled": True,
+            "min_severity": "critical",
+            "telegram": {},
+        }
+    }
+    cli.build_telegram_notifier(settings2)
+    assert settings2["alerting"]["telegram"] == {}

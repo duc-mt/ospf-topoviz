@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from src.events import TopologyEvent
-from src.notifier.base import BaseNotifier
+from src.notifier.base import BaseNotifier, alerting_master_disabled
 from src.notifier.event_log import EventLogConfig, EventLogExporter
 from src.notifier.loki import LokiConfig, LokiExporter
 from src.notifier.telegram import TelegramConfig, TelegramNotifier
@@ -42,15 +42,20 @@ class NotifierDispatcher:
         if not isinstance(alerting, dict):
             alerting = {}
 
+        master_disabled = alerting_master_disabled(alerting)
         if telegram is None:
             tg_dict = (
                 dict(alerting.get("telegram") or {})
                 if isinstance(alerting.get("telegram"), dict)
                 else {}
             )
-            for key in ("enabled", "min_severity", "cooldown_seconds"):
+            for key in ("min_severity", "cooldown_seconds"):
                 if key in alerting and key not in tg_dict:
                     tg_dict[key] = alerting[key]
+            if master_disabled:
+                tg_dict["enabled"] = False
+            elif "enabled" in alerting and "enabled" not in tg_dict:
+                tg_dict["enabled"] = alerting["enabled"]
             if state_dir is not None and not tg_dict.get("cooldown_state_path"):
                 from pathlib import Path
 
@@ -58,6 +63,15 @@ class NotifierDispatcher:
                     Path(state_dir) / ".telegram_cooldown.json"
                 )
             telegram = TelegramNotifier(TelegramConfig.from_dict(tg_dict))
+
+        if master_disabled:
+            return cls(
+                telegram=telegram,
+                webhooks=[],
+                loki=None,
+                zabbix=None,
+                event_log=None,
+            )
 
         webhooks: list[WebhookNotifier] = []
         raw_wh = alerting.get("webhooks") or ()

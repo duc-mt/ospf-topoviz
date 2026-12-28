@@ -141,3 +141,25 @@ def test_event_filtered_webhook_receives_critical_guard_trip_alert_but_skips_inf
 
         dispatch_topology_alerts(disp, in_sync_diff, graph, events=())
         assert mock_send.call_count == 1
+
+
+def test_alerting_master_toggle_false_disables_all_sinks(monkeypatch) -> None:
+    monkeypatch.delenv("TELEGRAM_ENABLED", raising=False)
+    for disabled_val in (False, "false"):
+        settings = {
+            "alerting": {
+                "enabled": disabled_val,
+                "telegram": {"enabled": True, "bot_token": "t", "chat_id": "1"},
+                "webhooks": [{"enabled": True, "url": "https://x.test"}],
+                "loki": {"enabled": True, "url": "http://loki:3100/loki/api/v1/push"},
+                "zabbix": {"enabled": True, "server": "127.0.0.1"},
+                "event_log": {"enabled": True, "path": "/tmp/e.jsonl"},
+            }
+        }
+        disp = NotifierDispatcher.from_settings(settings)
+        assert disp.has_alert_sinks() is False
+        assert disp.telegram is not None and disp.telegram.config.enabled is False
+        assert disp.webhooks == []
+        assert disp.loki is None
+        assert disp.zabbix is None
+        assert disp.event_log is None

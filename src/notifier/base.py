@@ -30,3 +30,26 @@ class BaseNotifier(ABC):
         Returns:
             True if delivered successfully, False if skipped, rate-limited, or failed.
         """
+
+
+def parse_bool(value: Any, default: bool = False) -> bool:
+    """Parse booleans from YAML values or string flags."""
+    if value is None:
+        return default
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in ("true", "1", "yes", "on"):
+            return True
+        if norm in ("false", "0", "no", "off", ""):
+            return False
+        return default
+    return bool(value)
+
+
+def alerting_master_disabled(alerting: dict[str, Any]) -> bool:
+    """True when ``alerting.enabled`` is explicitly set to a falsy value."""
+    return (
+        "enabled" in alerting
+        and alerting["enabled"] is not None
+        and not parse_bool(alerting["enabled"], True)
+    )
