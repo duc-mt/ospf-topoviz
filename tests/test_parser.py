@@ -21,8 +21,10 @@ from src.vendors.base import (
     KIND_TRANSIT,
     LinkRecord,
     Lsdb,
+    NeighborRecord,
     NetworkLsa,
     RouterLsa,
+    SourceDetail,
 )
 
 
@@ -310,3 +312,140 @@ def test_lower_metric_parallel_link_brings_its_own_interface_address():
     )
     (edge,) = _parser()._build(lsdb)["edges"]
     assert (edge["metric"], edge["interface_address"]) == (10, "10.2.0.1")
+
+
+def test_apply_details_matches_neighbor_to_segment_by_subnet():
+    lsdb = Lsdb(
+        router_lsas=[
+            RouterLsa(
+                "10.0.0.1",
+                area="0.0.0.0",
+                links=[
+                    LinkRecord(
+                        KIND_TRANSIT, "192.168.1.1", 10, link_data="192.168.1.1"
+                    ),
+                    LinkRecord(
+                        KIND_TRANSIT, "192.168.2.1", 10, link_data="192.168.2.1"
+                    ),
+                ],
+            ),
+            RouterLsa(
+                "10.0.0.2",
+                area="0.0.0.0",
+                links=[
+                    LinkRecord(
+                        KIND_TRANSIT, "192.168.1.1", 10, link_data="192.168.1.2"
+                    ),
+                    LinkRecord(
+                        KIND_TRANSIT, "192.168.2.1", 10, link_data="192.168.2.2"
+                    ),
+                ],
+            ),
+        ],
+        network_lsas=[
+            NetworkLsa(
+                "192.168.1.1",
+                dr="10.0.0.1",
+                area="0.0.0.0",
+                mask="255.255.255.0",
+                attached=["10.0.0.1", "10.0.0.2"],
+            ),
+            NetworkLsa(
+                "192.168.2.1",
+                dr="10.0.0.1",
+                area="0.0.0.0",
+                mask="255.255.255.0",
+                attached=["10.0.0.1", "10.0.0.2"],
+            ),
+        ],
+    )
+    detail = SourceDetail(
+        name="r1",
+        router_id="10.0.0.1",
+        neighbors_known=True,
+        neighbors=[
+            NeighborRecord(
+                router_id="10.0.0.2",
+                state="Full",
+                interface="eth1",
+                address="192.168.1.2",
+            ),
+            NeighborRecord(
+                router_id="10.0.0.2",
+                state="ExStart",
+                interface="eth2",
+                address="192.168.2.2",
+            ),
+        ],
+    )
+    edges = {
+        (e["source"], e["target"]): e
+        for e in OSPFParser.build_topology(lsdb, details=[detail])["edges"]
+    }
+    assert edges[("10.0.0.1", "net-192.168.1.1")]["interface"] == "eth1"
+    assert edges[("10.0.0.1", "net-192.168.1.1")]["nbr_state"] == "Full"
+    assert edges[("10.0.0.1", "net-192.168.2.1")]["interface"] == "eth2"
+    assert edges[("10.0.0.1", "net-192.168.2.1")]["nbr_state"] == "ExStart"
+
+
+def test_apply_details_distinguishes_transit_neighbor_from_p2p_link_by_subnet():
+    lsdb = Lsdb(
+        router_lsas=[
+            RouterLsa(
+                "10.0.0.1",
+                area="0.0.0.0",
+                links=[
+                    LinkRecord(KIND_P2P, "10.0.0.2", 10, link_data="10.12.0.1"),
+                    LinkRecord(
+                        KIND_TRANSIT, "192.168.1.1", 10, link_data="192.168.1.1"
+                    ),
+                ],
+            ),
+            RouterLsa(
+                "10.0.0.2",
+                area="0.0.0.0",
+                links=[
+                    LinkRecord(KIND_P2P, "10.0.0.1", 10, link_data="10.12.0.2"),
+                    LinkRecord(
+                        KIND_TRANSIT, "192.168.1.1", 10, link_data="192.168.1.2"
+                    ),
+                ],
+            ),
+        ],
+        network_lsas=[
+            NetworkLsa(
+                "192.168.1.1",
+                dr="10.0.0.1",
+                area="0.0.0.0",
+                mask="255.255.255.0",
+                attached=["10.0.0.1", "10.0.0.2"],
+            ),
+        ],
+    )
+    detail = SourceDetail(
+        name="r1",
+        router_id="10.0.0.1",
+        neighbors_known=True,
+        neighbors=[
+            NeighborRecord(
+                router_id="10.0.0.2",
+                state="Full",
+                interface="eth0",
+                address="10.12.0.2",
+            ),
+            NeighborRecord(
+                router_id="10.0.0.2",
+                state="ExStart",
+                interface="eth1",
+                address="192.168.1.2",
+            ),
+        ],
+    )
+    edges = {
+        (e["source"], e["target"]): e
+        for e in OSPFParser.build_topology(lsdb, details=[detail])["edges"]
+    }
+    assert edges[("10.0.0.1", "10.0.0.2")]["interface"] == "eth0"
+    assert edges[("10.0.0.1", "10.0.0.2")]["nbr_state"] == "Full"
+    assert edges[("10.0.0.1", "net-192.168.1.1")]["interface"] == "eth1"
+    assert edges[("10.0.0.1", "net-192.168.1.1")]["nbr_state"] == "ExStart"

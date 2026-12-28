@@ -183,6 +183,8 @@ class SpfResult:
                 found.append([node, *tail])
                 return
             for pred in sorted(self.preds.get(node, ()), key=node_sort_key):
+                if pred == node or pred in tail:
+                    continue
                 walk(pred, [node, *tail])
 
         walk(target, [])
@@ -196,7 +198,8 @@ def _usable(attrs: dict[str, Any], area: str | None) -> bool:
         return False
     if area is not None and attrs.get("area") != area:
         return False
-    return isinstance(attrs.get("metric"), int)
+    metric = attrs.get("metric")
+    return isinstance(metric, int) and not isinstance(metric, bool) and metric >= 0
 
 
 def spf(graph: nx.DiGraph, source: str, area: str | None = None) -> SpfResult:
@@ -206,14 +209,23 @@ def spf(graph: nx.DiGraph, source: str, area: str | None = None) -> SpfResult:
     ``area`` restricts the walk to links of one area (intra-area routes are calculated per area).
     The first hop of a path is the first *router* after ``source`` (a shared segment is looked through).
     """
+
+    def _prio(node: str) -> tuple[int, tuple]:
+        return (
+            0 if graph.nodes[node].get("type") == "network" else 1,
+            node_sort_key(node),
+        )
+
     dist = {source: 0}
     first: dict[str, set[str]] = {source: set()}
     preds: dict[str, set[str]] = {source: set()}
-    heap: list[tuple[int, tuple, str]] = [(0, node_sort_key(source), source)]
+    settled: set[str] = set()
+    heap: list[tuple[int, tuple[int, tuple], str]] = [(0, _prio(source), source)]
     while heap:
         d, _key, u = heapq.heappop(heap)
         if d > dist[u]:
             continue
+        settled.add(u)
         for v, attrs in graph.adj[u].items():
             if not _usable(attrs, area):
                 continue
@@ -228,9 +240,13 @@ def spf(graph: nx.DiGraph, source: str, area: str | None = None) -> SpfResult:
                 hops = set(first[u])
             if v not in dist or nd < dist[v]:
                 dist[v], first[v], preds[v] = nd, hops, {u}
-                heapq.heappush(heap, (nd, node_sort_key(v), v))
+                heapq.heappush(heap, (nd, _prio(v), v))
             elif nd == dist[v]:
-                first[v] |= hops
+                added = hops - first[v]
+                if added:
+                    first[v] |= added
+                    if v in settled:
+                        heapq.heappush(heap, (nd, _prio(v), v))
                 preds[v].add(u)
     return SpfResult(source, dist, first, preds)
 
@@ -492,22 +508,29 @@ def neighbor_findings(graph: nx.DiGraph, detail: SourceDetail) -> list[Finding]:
 
 
 def flap_findings(
-    current: Sequence[dict], previous: Sequence[dict] | None
+    current: Sequence[dict],
+    previous: Sequence[dict] | None,
+    *,
+    current_polled: Sequence[str] | None = None,
+    previous_polled: Sequence[str] | None = None,
 ) -> list[Finding]:
     """Neighbour changes since the previous accepted run (state changes, lost and new neighbours).
 
     Only routers whose neighbour table was read in *both* runs are compared, so polling a different set
     of seeds does not look like a mass neighbour loss.
     """
-    if not previous:
+    if not previous and not previous_polled:
         return []
-    common = {r["router"] for r in current} & {r["router"] for r in previous}
+    prev_rows = previous or ()
+    cur_routers = {r["router"] for r in current} | set(current_polled or ())
+    prev_routers = {r["router"] for r in prev_rows} | set(previous_polled or ())
+    common = cur_routers & prev_routers
 
     def key(row: dict) -> tuple:
         return (row["router"], row["neighbor"], row.get("interface") or "")
 
     now = {key(r): r for r in current if r["router"] in common}
-    before = {key(r): r for r in previous if r["router"] in common}
+    before = {key(r): r for r in prev_rows if r["router"] in common}
     out: list[Finding] = []
     for k in sorted(
         set(now) | set(before),
@@ -1136,11 +1159,19 @@ def asbr_findings(graph: nx.DiGraph, detail: SourceDetail) -> list[Finding]:
     router = detail.router_id
     if not router or router not in graph:
         return []
+    router_areas = set(graph.nodes[router].get("areas") or ())
     reachable = spf(graph, router).dist
     findings = []
     for node, attrs in graph.nodes(data=True):
         externals = attrs.get("externals")
         if not externals or node == router or node in reachable:
+            continue
+        visible = [
+            e
+            for e in externals
+            if e.get("area") is None or e.get("area") in router_areas
+        ]
+        if not visible:
             continue
         findings.append(
             Finding(
@@ -1149,11 +1180,11 @@ def asbr_findings(graph: nx.DiGraph, detail: SourceDetail) -> list[Finding]:
                 WARNING,
                 router,
                 node,
-                f"{router} has no path to ASBR {node} in the LSDB: its {len(externals)} external route(s) "
+                f"{router} has no path to ASBR {node} in the LSDB: its {len(visible)} external route(s) "
                 "are unusable from there",
                 "the LSDB graph has no usable link towards this ASBR (a one-way link, a missing adjacency or "
                 "an area that was not polled)",
-                {"prefixes": [e["prefix"] for e in externals][:20]},
+                {"prefixes": [e["prefix"] for e in visible][:20]},
             )
         )
     return findings
@@ -1310,7 +1341,10 @@ def correlate(
                 report.rib_checks.append(check)
         if previous is not None:
             report.findings += flap_findings(
-                graph.graph.get("neighbors") or [], previous.graph.get("neighbors")
+                graph.graph.get("neighbors") or [],
+                previous.graph.get("neighbors"),
+                current_polled=graph.graph.get("neighbors_polled"),
+                previous_polled=previous.graph.get("neighbors_polled"),
             )
     report.findings.sort(
         key=lambda f: (
@@ -1363,12 +1397,19 @@ def _trace_external(
     its total cost (cost to the ASBR plus the advertised metric), a type 2 route by its advertised metric and
     then by the cost to the ASBR. ASBRs that tie are equal-cost alternatives.
     """
-    tree = spf(graph, source)
-    ranked: list[tuple[tuple[int, int, int], dict[str, Any]]] = []
+    trees: dict[str | None, SpfResult] = {}
+
+    def tree_for(area: str | None) -> SpfResult:
+        if area not in trees:
+            trees[area] = spf(graph, source, area)
+        return trees[area]
+
+    ranked: list[tuple[tuple[int, int, int], dict[str, Any], SpfResult]] = []
     result.origins = origins
     for origin in origins:
         asbr, kind = origin["node"], origin["metric_type"]
-        cost_to = tree.dist.get(asbr)
+        origin_tree = tree_for(origin.get("area"))
+        cost_to = origin_tree.dist.get(asbr)
         type1 = kind in (ROUTE_E1, ROUTE_N1)
         total = (
             None
@@ -1390,7 +1431,7 @@ def _trace_external(
         result.externals.append(entry)
         if cost_to is not None:
             rank = (0, total, cost_to) if type1 else (1, origin["metric"], cost_to)
-            ranked.append((rank, entry))
+            ranked.append((rank, entry, origin_tree))
         if origin["forwarding_address"] not in (None, "0.0.0.0", "::"):
             result.notes.append(
                 f"{asbr} advertises forwarding address {origin['forwarding_address']}: traffic is sent there, "
@@ -1403,13 +1444,13 @@ def _trace_external(
             + ", ".join(sorted({o["node"] for o in origins}, key=node_sort_key))
         )
         return
-    best_rank = min(rank for rank, _entry in ranked)
-    chosen = [entry for rank, entry in ranked if rank == best_rank]
-    for entry in chosen:
+    best_rank = min(rank for rank, _entry, _tree in ranked)
+    chosen = [(entry, t) for rank, entry, t in ranked if rank == best_rank]
+    for entry, t in chosen:
         entry["selected"] = True
-        result.paths += tree.paths(entry["asbr"])
+        result.paths += t.paths(entry["asbr"])
     result.paths = result.paths[:8]
-    result.spf_cost = chosen[0]["total_cost"]
+    result.spf_cost = chosen[0][0]["total_cost"]
     result.notes.append(
         "external route: the path drawn leads to the ASBR; "
         + (
@@ -1423,6 +1464,8 @@ def _trace_external(
         result.verdict = (
             "in LSDB, not in RIB" if collected else "external route in LSDB"
         )
+    elif not result.rib.get("active", True):
+        result.verdict = "OSPF route overridden in RIB"
     elif result.rib["metric"] is not None and result.rib["metric"] != result.spf_cost:
         result.verdict = "RIB cost differs from SPF"
     else:
@@ -1468,10 +1511,13 @@ def trace_prefix(
 
     def covers(prefix: str) -> bool:
         net = ipaddress.ip_network(prefix, strict=False)
-        if isinstance(query, ipaddress.IPv4Address):
+        if net.version != query.version:
+            return False
+        if isinstance(query, (ipaddress.IPv4Address, ipaddress.IPv6Address)):
             return query in net
-        return query.subnet_of(net) if net.version == query.version else False
+        return query.subnet_of(net)
 
+    source_areas = set(graph.nodes[source].get("areas") or ())
     rib_best = None
     for route in (detail.routes or ()) if detail else ():
         if covers(route.cidr) and (
@@ -1484,7 +1530,17 @@ def trace_prefix(
         key=lambda p: ipaddress.ip_network(p).prefixlen,
         default=None,
     )
-    ext_index = external_origins(graph)
+    ext_index = {
+        prefix: visible
+        for prefix, origs in external_origins(graph).items()
+        if (
+            visible := [
+                o
+                for o in origs
+                if o.get("area") is None or o.get("area") in source_areas
+            ]
+        )
+    }
     ext_best = max(
         (p for p in ext_index if covers(p)),
         key=lambda p: ipaddress.ip_network(p).prefixlen,
@@ -1540,12 +1596,21 @@ def trace_prefix(
         return result
 
     result.origins = index.get(result.prefix, [])
+    trees: dict[str | None, SpfResult] = {}
     best: int | None = None
     best_paths: list[list[str]] = []
     hops: set[str] = set()
     for origin in result.origins:
-        for area in [*sorted(graph.nodes[source].get("areas") or ()), None]:
-            tree = spf(graph, source, area)
+        origin_area = origin.get("area")
+        candidates = (
+            [origin_area, None]
+            if origin_area and origin_area in source_areas
+            else [None]
+        )
+        for area in candidates:
+            if area not in trees:
+                trees[area] = spf(graph, source, area)
+            tree = trees[area]
             cost = _origin_cost(tree, origin)
             if cost is None:
                 continue
@@ -1554,7 +1619,7 @@ def trace_prefix(
             if cost == best:
                 best_paths += tree.paths(origin["node"])
                 hops |= _first_hop_routers(graph, tree.first_hops[origin["node"]])
-            break  # the first area (or the whole graph) that reaches it
+            break  # origin area (if shared with source) or the whole graph that reaches it
     result.spf_cost = best
     result.paths = best_paths[:8]
 
@@ -1567,6 +1632,8 @@ def trace_prefix(
             )
     elif result.rib is None:
         result.verdict = "in LSDB, not in RIB"
+    elif not result.rib.get("active", True):
+        result.verdict = "OSPF route overridden in RIB"
     else:
         via = {h["router"] for h in result.rib["next_hops"] if h["router"]}
         if result.rib["metric"] is not None and result.rib["metric"] != best:

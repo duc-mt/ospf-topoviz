@@ -15,6 +15,7 @@ Notes:         Requires Python 3.8+
 from __future__ import annotations
 
 import ipaddress
+import math
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -334,7 +335,9 @@ class LsdbAdapter(ABC):
 
 
 _BW_RE = re.compile(
-    r"([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*\(?\s*(gbps|mbps|kbps|bits/sec|bps|bytes/sec|b/s)?",
+    r"([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*\(?\s*"
+    r"(gbits/sec|mbits/sec|kbits/sec|gbytes/sec|mbytes/sec|kbytes/sec|"
+    r"gbps|mbps|kbps|bits/sec|bytes/sec|bps|b/s)?(?![a-zA-Z/])",
     re.IGNORECASE,
 )
 
@@ -348,14 +351,25 @@ def parse_te_bandwidth_bps(text: str) -> float | None:
         val = float(m.group(1))
     except ValueError:
         return None
-    unit = (m.group(2) or "").lower()
-    if unit == "gbps":
+    if not math.isfinite(val):
+        return None
+    raw_unit = m.group(2) or ""
+    if raw_unit in ("Bps", "B/s"):
+        return val * 8.0
+    unit = raw_unit.lower()
+    if unit in ("gbps", "gbits/sec"):
         return val * 1_000_000_000.0
-    if unit == "mbps":
+    if unit in ("mbps", "mbits/sec"):
         return val * 1_000_000.0
-    if unit == "kbps":
+    if unit in ("kbps", "kbits/sec"):
         return val * 1_000.0
-    if unit in ("bits/sec", "bps"):
+    if unit == "gbytes/sec":
+        return val * 8_000_000_000.0
+    if unit == "mbytes/sec":
+        return val * 8_000_000.0
+    if unit == "kbytes/sec":
+        return val * 8_000.0
+    if unit in ("bits/sec", "bps", "b/s"):
         return val
     # RFC 3630 raw IEEE-754 float values default to bytes/sec when printed without explicit bps units
     return val * 8.0

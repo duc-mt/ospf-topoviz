@@ -243,25 +243,28 @@ def parse_junos_opaque_te_text(raw: str) -> list[TeLinkLsa]:
     def flush() -> None:
         nonlocal cur
         if cur is not None and cur.get("adv") and cur.get("link_id"):
-            prios = cur.get("unreserved") or {}
-            unres = [prios.get(i, 0.0) for i in range(8)] if prios else []
-            results.append(
-                TeLinkLsa(
-                    adv_router=cur["adv"],
-                    area=dotted_area(cur["area"]),
-                    link_id=cur["link_id"],
-                    local_ip=cur.get("local_ip"),
-                    remote_ip=cur.get("remote_ip"),
-                    te_metric=cur.get("te_metric"),
-                    max_bw_bps=cur.get("max_bw_bps"),
-                    max_reservable_bw_bps=cur.get("max_res_bw_bps"),
-                    unreserved_bw_bps=unres,
-                    admin_groups=cur.get("admin_groups"),
-                    srlgs=sorted(cur.get("srlgs") or ()),
-                    age=cur.get("age"),
-                    seq=cur.get("seq"),
+            lsa_id = cur.get("lsa_id") or ""
+            is_te_opaque = not lsa_id or lsa_id.split(".", 1)[0] == "1"
+            if is_te_opaque:
+                prios = cur.get("unreserved") or {}
+                unres = [prios.get(i, 0.0) for i in range(8)] if prios else []
+                results.append(
+                    TeLinkLsa(
+                        adv_router=cur["adv"],
+                        area=dotted_area(cur["area"]),
+                        link_id=cur["link_id"],
+                        local_ip=cur.get("local_ip"),
+                        remote_ip=cur.get("remote_ip"),
+                        te_metric=cur.get("te_metric"),
+                        max_bw_bps=cur.get("max_bw_bps"),
+                        max_reservable_bw_bps=cur.get("max_res_bw_bps"),
+                        unreserved_bw_bps=unres,
+                        admin_groups=cur.get("admin_groups"),
+                        srlgs=sorted(cur.get("srlgs") or ()),
+                        age=cur.get("age"),
+                        seq=cur.get("seq"),
+                    )
                 )
-            )
         cur = None
 
     for line in (raw or "").splitlines():
@@ -273,6 +276,7 @@ def parse_junos_opaque_te_text(raw: str) -> list[TeLinkLsa]:
             flush()
             cur = {
                 "area": area,
+                "lsa_id": _clean(m.group(1)),
                 "adv": _clean(m.group(2)),
                 "seq": parse_seq(m.group(3)),
                 "age": int(m.group(4)),

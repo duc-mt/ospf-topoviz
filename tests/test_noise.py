@@ -214,6 +214,41 @@ def test_a_router_with_one_flushing_lsa_and_one_live_one_stays():
     )  # the flushing LSA's prefix is not advertised
 
 
+def test_abr_flushing_in_one_area_only_suppresses_dead_links_in_that_area():
+    lsdb = Lsdb(
+        router_lsas=[
+            router(A, [p2p(B, "10.0.12.1", 10)], AREA0),
+            router(A, [p2p(C, "10.1.13.1", 10)], AREA1),
+            router(B, [p2p(A, "10.0.12.2", 10)], AREA0),
+            router(
+                C,
+                [p2p(A, "10.1.13.2", 10), transit("10.1.0.1", "10.1.0.3", 10)],
+                AREA1,
+            ),
+        ],
+        network_lsas=[net_lsa("10.1.0.1", C, 100, attached=(C, A), area=AREA1)],
+        process_ids=[],
+    )
+    lsdb.router_lsas[0].age = 100
+    lsdb.router_lsas[1].age = 3600
+    lsdb.router_lsas[2].age = 100
+    lsdb.router_lsas[3].age = 100
+    parsed = topo(lsdb)
+    node_a = next(n for n in parsed["nodes"] if n["id"] == A)
+    assert node_a["areas"] == [AREA0]
+    edge_pairs = {(e["source"], e["target"]): e for e in parsed["edges"]}
+    assert (A, B) in edge_pairs and edge_pairs[(A, B)]["area"] == AREA0
+    assert (B, A) in edge_pairs and edge_pairs[(B, A)]["area"] == AREA0
+    assert (C, A) not in edge_pairs
+    assert ("net-10.1.0.1", A) not in edge_pairs
+    assert parsed["metadata"]["unverified_links"] == 0
+    assert parsed["metadata"]["one_way_links"] == 0
+    assert any(
+        e["type"] == "router" and e["id"] == A and e["area"] == AREA1
+        for e in parsed["metadata"]["flushing_lsas"]
+    )
+
+
 def test_a_live_copy_of_the_same_network_lsa_keeps_the_network():
     lsdb = re_election(with_old=False)
     lsdb.network_lsas.append(

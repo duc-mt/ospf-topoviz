@@ -735,3 +735,262 @@ def test_trace_from_a_chosen_router_uses_only_the_lsdb():
 def test_trace_rejects_bad_input(target, source):
     with pytest.raises(ValueError):
         trace_prefix(graph_of(square()), [detail_a()], target, source)
+
+
+# ============================================================ Phase 2: H1
+def test_spf_first_hops_includes_transit_network_ecmp_path_downstream():
+    E, F = "10.0.0.5", "10.0.0.6"
+    lsdb = Lsdb(
+        router_lsas=[
+            router(A, [p2p(E, "10.1.5.1", 10), p2p(C, "10.1.3.1", 10)]),
+            router(E, [p2p(A, "10.1.5.5", 10), p2p(D, "10.4.5.5", 10)]),
+            router(
+                C,
+                [
+                    p2p(A, "10.1.3.3", 10),
+                    LinkRecord(
+                        kind=KIND_TRANSIT,
+                        link_id="10.34.0.3",
+                        link_data="10.34.0.3",
+                        metric=10,
+                    ),
+                ],
+            ),
+            router(
+                D,
+                [
+                    p2p(E, "10.4.5.4", 10),
+                    LinkRecord(
+                        kind=KIND_TRANSIT,
+                        link_id="10.34.0.3",
+                        link_data="10.34.0.4",
+                        metric=10,
+                    ),
+                    p2p(F, "10.4.6.4", 10),
+                ],
+            ),
+            router(F, [p2p(D, "10.4.6.6", 10)]),
+        ],
+        network_lsas=[
+            NetworkLsa(
+                address="10.34.0.3",
+                dr=C,
+                area=AREA0,
+                mask="255.255.255.0",
+                attached=[C, D],
+                seq=-2147483645,
+                age=10,
+            )
+        ],
+        process_ids=["1"],
+        router_id=A,
+    )
+    tree = spf(graph_of(lsdb), A)
+    assert tree.dist[D] == 20
+    assert tree.dist[F] == 30
+    assert tree.first_hops[D] == {E, C}
+    assert tree.first_hops[F] == {E, C}
+
+
+def test_spf_ignores_negative_metric_edges_and_paths_handles_zero_cost_cycle():
+    import networkx as nx
+
+    g_neg = nx.DiGraph()
+    g_neg.add_node(A, type="router")
+    g_neg.add_node(B, type="router")
+    g_neg.add_edge(A, B, metric=-5)
+    assert B not in spf(g_neg, A).dist
+
+    g_cyc = nx.DiGraph()
+    for n in (A, B, C, D):
+        g_cyc.add_node(n, type="router")
+    g_cyc.add_edge(A, B, metric=0)
+    g_cyc.add_edge(B, C, metric=0)
+    g_cyc.add_edge(C, B, metric=0)
+    g_cyc.add_edge(C, D, metric=1)
+    assert spf(g_cyc, A).paths(D) == [[A, B, C, D]]
+
+
+# ============================================================ Phase 2: H9
+def test_trace_prefix_handles_ipv6_address_without_crashing():
+    from src.vendors.base import ExternalLsa
+
+    lsdb = square()
+    lsdb.external_lsas = [
+        ExternalLsa(
+            adv_router=D,
+            prefix="2001:db8::/32",
+            metric=10,
+            metric_type="E2",
+            area=None,
+            age=10,
+            seq=-2147483645,
+        )
+    ]
+    result = trace_prefix(graph_of(lsdb), [], "2001:db8::1", source=A)
+    assert result.prefix == "2001:db8::/32"
+    assert result.verdict == "external route in LSDB"
+
+
+def test_trace_prefix_uses_origin_area_for_shared_abrs():
+    # A and B are both ABRs in Area 0 (via D, cost 25+25=50) and Area 1 (via C, cost 10+10=20).
+    # B originates 10.99.0.0/24 (metric 5) in Area 1 only.
+    lsdb = Lsdb(
+        router_lsas=[
+            router(A, [p2p(D, "10.0.14.1", 25)], area=AREA0, abr=True),
+            router(D, [p2p(A, "10.0.14.4", 25), p2p(B, "10.0.24.4", 25)], area=AREA0),
+            router(B, [p2p(D, "10.0.24.2", 25)], area=AREA0, abr=True),
+            router(A, [p2p(C, "10.1.13.1", 10)], area=AREA1, abr=True),
+            router(C, [p2p(A, "10.1.13.3", 10), p2p(B, "10.1.23.3", 10)], area=AREA1),
+            router(
+                B,
+                [
+                    p2p(C, "10.1.23.2", 10),
+                    stub("10.99.0.0", "255.255.255.0", 5),
+                ],
+                area=AREA1,
+                abr=True,
+            ),
+        ],
+        network_lsas=[],
+        process_ids=["1"],
+        router_id=A,
+    )
+    result = trace_prefix(graph_of(lsdb), [], "10.99.0.1", source=A)
+    assert result.spf_cost == 25
+    assert result.paths == [[A, C, B]]
+
+
+def test_trace_prefix_reports_overridden_when_rib_route_is_inactive():
+    from src.vendors.base import ExternalLsa
+
+    detail = detail_a([route("10.9.0.0/24", 25, [B_HOP, C_HOP], active=False)])
+    internal = trace_prefix(graph_of(square()), [detail], "10.9.0.1", source=A)
+    assert "overridden" in internal.verdict.lower()
+
+    lsdb_ext = square()
+    lsdb_ext.external_lsas = [
+        ExternalLsa(
+            adv_router=D,
+            prefix="203.0.113.0/24",
+            metric=20,
+            metric_type="E2",
+            area=None,
+            age=10,
+            seq=-2147483645,
+        )
+    ]
+    detail_ext = detail_a(
+        [route("203.0.113.0/24", 20, [B_HOP, C_HOP], rtype="E2", active=False)]
+    )
+    external = trace_prefix(graph_of(lsdb_ext), [detail_ext], "203.0.113.1", source=A)
+    assert "overridden" in external.verdict.lower()
+
+
+def test_trace_prefix_and_asbr_findings_scope_type7_nssa_to_its_area():
+    from src.correlation import ASBR_UNREACHABLE, asbr_findings
+    from src.vendors.base import ExternalLsa
+
+    # R1 (A) in Area 0 only, ABR R2 (B) in Area 0 & 1, ASBR R3 (C) in Area 1 only (disconnected in test 2).
+    lsdb = Lsdb(
+        router_lsas=[
+            router(A, [p2p(B, "10.0.12.1", 10)], area=AREA0),
+            router(B, [p2p(A, "10.0.12.2", 10)], area=AREA0, abr=True),
+            router(B, [p2p(C, "10.1.23.2", 10)], area=AREA1, abr=True),
+            router(C, [p2p(B, "10.1.23.3", 10)], area=AREA1),
+        ],
+        nssa_lsas=[
+            ExternalLsa(
+                adv_router=C,
+                prefix="198.51.100.0/24",
+                metric=15,
+                metric_type="N2",
+                area=AREA1,
+                age=10,
+                seq=-2147483645,
+            )
+        ],
+        process_ids=["1"],
+        router_id=A,
+    )
+    g = graph_of(lsdb)
+    assert trace_prefix(g, [], "198.51.100.1", source=A).verdict == "no route"
+    in_area1 = trace_prefix(g, [], "198.51.100.1", source=B)
+    assert in_area1.verdict == "external route in LSDB"
+    assert in_area1.paths == [[B, C]]
+
+    # Disconnected Area 1 ASBR with only Type 7 NSSA must not trigger ASBR_UNREACHABLE for Area 0-only R1.
+    lsdb_split = Lsdb(
+        router_lsas=[
+            router(A, [stub("10.0.0.1", "255.255.255.255", 1)], area=AREA0),
+            router(C, [stub("10.0.0.3", "255.255.255.255", 1)], area=AREA1),
+        ],
+        nssa_lsas=[
+            ExternalLsa(
+                adv_router=C,
+                prefix="198.51.100.0/24",
+                metric=15,
+                metric_type="N2",
+                area=AREA1,
+                age=10,
+                seq=-2147483645,
+            )
+        ],
+        process_ids=["1"],
+        router_id=A,
+    )
+    g_split = graph_of(lsdb_split)
+    assert [
+        f
+        for f in asbr_findings(g_split, SourceDetail("s", router_id=A))
+        if f.kind == ASBR_UNREACHABLE
+    ] == []
+
+
+# ============================================================ Phase 2: H10
+def test_correlate_flags_nbr_lost_when_polled_router_loses_all_neighbors():
+    prev_detail = SourceDetail(
+        name="seed-a",
+        router_id=A,
+        neighbors=[
+            nbr(B, "Full", interface="eth1"),
+            nbr(C, "Full", interface="eth2"),
+        ],
+        neighbors_known=True,
+    )
+    curr_detail = SourceDetail(
+        name="seed-a",
+        router_id=A,
+        neighbors=[],
+        neighbors_known=True,
+    )
+    previous = graph_of(square(), [prev_detail])
+    current = graph_of(square(), [curr_detail])
+    report = correlate(current, [curr_detail], previous=previous)
+    lost = [f for f in report.findings if f.kind == NBR_LOST]
+    assert {(f.router, f.subject, f.severity) for f in lost} == {
+        (A, B, "critical"),
+        (A, C, "critical"),
+    }
+
+
+def test_correlate_does_not_flag_nbr_lost_when_seed_was_not_polled_for_neighbors():
+    prev_detail = SourceDetail(
+        name="seed-a",
+        router_id=A,
+        neighbors=[
+            nbr(B, "Full", interface="eth1"),
+            nbr(C, "Full", interface="eth2"),
+        ],
+        neighbors_known=True,
+    )
+    curr_detail = SourceDetail(
+        name="seed-a",
+        router_id=A,
+        neighbors=[],
+        neighbors_known=False,
+    )
+    previous = graph_of(square(), [prev_detail])
+    current = graph_of(square(), [curr_detail])
+    report = correlate(current, [curr_detail], previous=previous)
+    assert [f for f in report.findings if f.kind == NBR_LOST] == []
