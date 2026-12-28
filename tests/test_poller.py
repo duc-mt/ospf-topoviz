@@ -131,6 +131,59 @@ def test_file_poller_missing_router_file_raises(tmp_path):
         FilePoller(tmp_path).poll()
 
 
+def test_file_poller_read_timeout_does_not_block_until_thread_exits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    import time
+
+    from src.poller import PollerError
+
+    path = tmp_path / "router_lsdb.txt"
+    path.write_text("router output", encoding="utf-8")
+    release = threading.Event()
+    real_read_text = Path.read_text
+
+    def slow_read(self: Path, *args, **kwargs) -> str:
+        if self == path:
+            release.wait(2.5)
+            return "late"
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", slow_read)
+    poller = FilePoller(tmp_path, read_timeout=0.1)
+    t0 = time.monotonic()
+    try:
+        with pytest.raises(PollerError, match="Timed out reading"):
+            poller._read_with_timeout(path)
+        elapsed = time.monotonic() - t0
+    finally:
+        release.set()
+
+    assert elapsed < 0.8, f"_read_with_timeout blocked for {elapsed:.2f}s"
+
+
+def test_poll_lock_is_held_does_not_create_or_truncate_lock_file(
+    tmp_path: Path,
+) -> None:
+    from src.poller import PollLock
+
+    missing_lock = tmp_path / "missing" / ".poll.lock"
+    assert PollLock.is_held(missing_lock) is False
+    assert not missing_lock.exists()
+
+    lock_file = tmp_path / ".poll.lock"
+    lock_file.write_text("99999\n", encoding="utf-8")
+    assert PollLock.is_held(lock_file) is False
+    assert lock_file.read_text(encoding="utf-8") == "99999\n"
+
+    with PollLock(lock_file):
+        assert PollLock.is_held(lock_file) is True
+        assert lock_file.read_text(encoding="utf-8").strip() == str(os.getpid())
+
+    assert PollLock.is_held(lock_file) is False
+
+
 # ----------------------------------------- GraphEngine dry_run + changelog
 def _topology() -> dict:
     ids = ["10.0.0.1", "10.0.0.2", "10.0.0.3"]

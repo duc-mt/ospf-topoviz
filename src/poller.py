@@ -164,12 +164,41 @@ class PollLock:
 
     @classmethod
     def is_held(cls, path: str | os.PathLike) -> bool:
-        """True if some other holder has the lock right now (a probe: it takes and drops the lock)."""
-        probe = cls(path)
-        if probe.acquire():
-            probe.release()
+        """True if another holder currently holds the lock, without creating or truncating it."""
+        lock_path = Path(path)
+        if not lock_path.exists():
             return False
-        return True
+        mode = "rb" if fcntl is not None else "r+b"
+        try:
+            handle = lock_path.open(mode)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return False
+        try:
+            if fcntl is not None:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except OSError:
+                    return True
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    logger.debug("Could not release probe lock on %s", lock_path)
+                return False
+            handle.seek(0)
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError:
+                return True
+            try:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            except OSError:
+                logger.debug("Could not release probe lock on %s", lock_path)
+            return False
+        finally:
+            handle.close()
 
     def __enter__(self) -> PollLock:
         if not self.acquire():
@@ -486,7 +515,7 @@ class FilePoller(BasePoller):
         directory: str | os.PathLike,
         device_type: str = "cisco_ios",
         process_id: str | None = None,
-        read_timeout: int = 10,
+        read_timeout: float = 10,
     ) -> None:
         self.directory = Path(directory)
         self.device_type = device_type
@@ -501,16 +530,20 @@ class FilePoller(BasePoller):
     def _read_with_timeout(self, path: Path) -> str:
         if not path.exists():
             return ""
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        timed_out = False
+        try:
             future = executor.submit(path.read_text, encoding="utf-8")
-            try:
-                return future.result(timeout=self.read_timeout)
-            except concurrent.futures.TimeoutError as exc:
-                raise PollerError(
-                    f"Timed out reading {path} after {self.read_timeout}s"
-                ) from exc
-            except OSError as exc:
-                raise PollerError(f"Could not read replay file {path}: {exc}") from exc
+            return future.result(timeout=self.read_timeout)
+        except concurrent.futures.TimeoutError as exc:
+            timed_out = True
+            raise PollerError(
+                f"Timed out reading {path} after {self.read_timeout}s"
+            ) from exc
+        except OSError as exc:
+            raise PollerError(f"Could not read replay file {path}: {exc}") from exc
+        finally:
+            executor.shutdown(wait=not timed_out, cancel_futures=True)
 
     def poll(self) -> RawLSDB:
         """Read ``router_lsdb.txt`` (required); the other files (``network_lsdb.txt``, ``neighbors.txt``,
