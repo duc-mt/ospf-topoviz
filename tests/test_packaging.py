@@ -200,3 +200,41 @@ def test_ci_tests_python_311_and_312() -> None:
     versions = test_job["strategy"]["matrix"]["python-version"]
     assert "3.11" in versions
     assert "3.12" in versions
+
+
+def test_ci_runs_ruff_format_check_and_explorer_docs_js() -> None:
+    import yaml
+
+    ci_data = yaml.safe_load(
+        (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    )
+    runs = "\n".join(
+        str(step.get("run", "")) for step in ci_data["jobs"]["test"]["steps"]
+    )
+    assert "ruff format --check" in runs
+    assert "node tests/js/test_explorer_docs.js" in runs
+
+
+def test_ci_uses_node24_compatible_actions() -> None:
+    import yaml
+
+    deprecated = {
+        "actions/checkout@v4",
+        "actions/setup-python@v5",
+        "actions/setup-node@v4",
+        "actions/upload-artifact@v4",
+        "actions/download-artifact@v4",
+        "softprops/action-gh-release@v2",
+    }
+    ci_data = yaml.safe_load(
+        (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    )
+    used = {
+        step["uses"]
+        for job in ci_data["jobs"].values()
+        for step in job["steps"]
+        if "uses" in step
+    }
+    assert used.isdisjoint(deprecated), (
+        f"deprecated Node 20 actions found: {used & deprecated}"
+    )

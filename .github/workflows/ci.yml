@@ -24,10 +24,10 @@ jobs:
         python-version: ["3.11", "3.12"]
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
           cache: "pip"
@@ -38,9 +38,9 @@ jobs:
           sudo apt-get install -y graphviz
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: "20"
+          node-version: "22"
 
       - name: Install dependencies
         run: |
@@ -54,9 +54,12 @@ jobs:
         run: |
           pip install "ruff>=0.9.0"
           ruff check .
+          ruff format --check .
 
-      - name: Run JS simulation tests
-        run: node tests/js/test_simulation.js
+      - name: Run JS tests
+        run: |
+          node tests/js/test_simulation.js
+          node tests/js/test_explorer_docs.js
 
       - name: Run test suite
         run: pytest tests/ -v
@@ -67,10 +70,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.11"
 
@@ -104,7 +107,7 @@ jobs:
           test -s "$TMPDIR/topology.html"
 
       - name: Upload Linux Binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ospf-topoviz-linux
           path: dist/ospf-topoviz-linux-amd64
@@ -118,10 +121,10 @@ jobs:
       contents: write
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download Linux Artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ospf-topoviz-linux
           path: bin
@@ -150,7 +153,7 @@ jobs:
           fi
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.release_info.outputs.tag_name }}
           name: ${{ steps.release_info.outputs.release_name }}
