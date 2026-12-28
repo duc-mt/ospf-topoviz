@@ -238,3 +238,48 @@ def test_ci_uses_node24_compatible_actions() -> None:
     assert used.isdisjoint(deprecated), (
         f"deprecated Node 20 actions found: {used & deprecated}"
     )
+
+
+def test_load_settings_does_not_autocopy_on_optional_typo_or_dry_run(tmp_path) -> None:
+    import pytest
+
+    import main
+    from src.config import ConfigError, load_settings
+
+    example = tmp_path / "settings.yaml.example"
+    example.write_text("device:\n  host: 192.0.2.1\n", encoding="utf-8")
+
+    # Optional load must not create settings.yaml
+    target = tmp_path / "settings.yaml"
+    assert load_settings(target, required=False) == {}
+    assert not target.exists()
+
+    # Typo / custom filename must not copy settings.yaml.example
+    typo = tmp_path / "prod.yaml"
+    with pytest.raises(ConfigError):
+        load_settings(typo, required=True)
+    assert not typo.exists()
+
+    # CLI --dry-run must not silently create settings.yaml
+    rc = main.run(main.parse_args(["--dry-run", "--config", str(target)]))
+    assert rc == main.EXIT_ERROR
+    assert not target.exists()
+
+    # Explicit auto_create=True only copies default settings.yaml (with 0600 permissions)
+    with pytest.raises(ConfigError):
+        load_settings(typo, required=True, auto_create=True)
+    assert not typo.exists()
+
+    loaded = load_settings(target, required=True, auto_create=True)
+    assert loaded == {"device": {"host": "192.0.2.1"}}
+    assert (target.stat().st_mode & 0o777) == 0o600
+
+
+def test_systemd_timer_does_not_require_service() -> None:
+    timer_text = (ROOT / "systemd" / "ospf-topoviz.timer").read_text(encoding="utf-8")
+    active_lines = [
+        ln.strip()
+        for ln in timer_text.splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    ]
+    assert not any(ln.startswith("Requires=") for ln in active_lines)
