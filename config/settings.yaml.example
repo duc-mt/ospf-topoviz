@@ -127,6 +127,7 @@ server:
   host: 127.0.0.1
   port: 8080
   poll_interval: 0           # seconds between polls the server starts by itself; 0 = only on POST /api/poll
+  # poll_cooldown: 10        # minimum seconds between completed POST /api/poll runs (429 if faster)
 
 # Alerting & Notifications (Telegram, Webhooks)
 alerting:

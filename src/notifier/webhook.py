@@ -12,7 +12,13 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from src.events import TopologyEvent
-from src.notifier.base import BaseNotifier
+from src.notifier.base import (
+    BaseNotifier,
+    build_no_redirect_opener,
+    parse_bool,
+    sanitize_url,
+    validate_http_url,
+)
 from src.notifier.telegram import SEVERITY_LEVELS
 
 logger = logging.getLogger("ospf_tracker.notifier.webhook")
@@ -46,7 +52,7 @@ class WebhookConfig:
             sev = "warning"
         return cls(
             name=str(data.get("name") or "webhook"),
-            enabled=bool(data.get("enabled", False)),
+            enabled=parse_bool(data.get("enabled"), False),
             url=url,
             format=fmt,
             min_severity=sev,
@@ -62,12 +68,14 @@ class WebhookNotifier(BaseNotifier):
     def __init__(self, config: WebhookConfig) -> None:
         self.config = config
 
-    def matches_events(self, events: Sequence[TopologyEvent]) -> bool:
-        """True if this webhook subscribes to any of the emitted events (or has no event filter)."""
+    def matches_events(
+        self, events: Sequence[TopologyEvent], *, level: str = "warning"
+    ) -> bool:
+        """True if this webhook subscribes to any emitted event, has no filter, or receives a critical alert with no events."""
         if not self.config.events:
             return True
         if not events:
-            return False
+            return level.lower() == "critical"
         wanted = set(self.config.events)
         return any(ev.event_type in wanted for ev in events)
 
@@ -130,6 +138,13 @@ class WebhookNotifier(BaseNotifier):
         _ = attachment_path
         if not self.config.enabled or not self.config.url:
             return False
+        if not validate_http_url(self.config.url):
+            logger.warning(
+                "Webhook '%s' rejected invalid URL: %s",
+                self.config.name,
+                sanitize_url(self.config.url),
+            )
+            return False
         lvl_rank = SEVERITY_LEVELS.get(level.lower(), 1)
         min_rank = SEVERITY_LEVELS.get(self.config.min_severity.lower(), 1)
         if lvl_rank < min_rank:
@@ -145,9 +160,14 @@ class WebhookNotifier(BaseNotifier):
         req = urllib.request.Request(
             self.config.url, data=body, headers=headers, method="POST"
         )
+        opener = build_no_redirect_opener()
         try:
-            with urllib.request.urlopen(req, timeout=self.config.timeout) as resp:
+            with opener.open(req, timeout=self.config.timeout) as resp:
                 return 200 <= getattr(resp, "status", 200) < 300
-        except (urllib.error.URLError, OSError, TimeoutError) as exc:
-            logger.warning("Webhook '%s' delivery failed: %s", self.config.name, exc)
+        except (urllib.error.URLError, OSError, TimeoutError, ValueError) as exc:
+            logger.warning(
+                "Webhook '%s' delivery failed: %s",
+                self.config.name,
+                sanitize_url(exc),
+            )
             return False

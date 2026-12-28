@@ -13,6 +13,12 @@ from datetime import UTC, datetime
 from typing import Any
 
 from src.events import TopologyEvent
+from src.notifier.base import (
+    build_no_redirect_opener,
+    parse_bool,
+    sanitize_url,
+    validate_http_url,
+)
 
 logger = logging.getLogger("ospf_tracker.notifier.loki")
 
@@ -36,7 +42,7 @@ class LokiConfig:
             data.get("url") or os.environ.get("OSPF_MONITOR_LOKI_URL") or ""
         ).strip()
         return cls(
-            enabled=bool(data.get("enabled", False)),
+            enabled=parse_bool(data.get("enabled"), False),
             url=url,
             job=str(data.get("job") or "ospf-topoviz"),
             asn=str(data.get("asn") or "0"),
@@ -87,6 +93,12 @@ class LokiExporter:
         """Push events to Loki; returns True if delivered cleanly."""
         if not self.config.enabled or not self.config.url or not events:
             return False
+        if not validate_http_url(self.config.url):
+            logger.warning(
+                "Grafana Loki push rejected invalid URL: %s",
+                sanitize_url(self.config.url),
+            )
+            return False
         payload = self.build_payload(events)
         body = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
         headers = {"Content-Type": "application/json; charset=utf-8"}
@@ -95,9 +107,10 @@ class LokiExporter:
         req = urllib.request.Request(
             self.config.url, data=body, headers=headers, method="POST"
         )
+        opener = build_no_redirect_opener()
         try:
-            with urllib.request.urlopen(req, timeout=self.config.timeout) as resp:
+            with opener.open(req, timeout=self.config.timeout) as resp:
                 return 200 <= getattr(resp, "status", 200) < 300
-        except (urllib.error.URLError, OSError, TimeoutError) as exc:
-            logger.warning("Grafana Loki push failed: %s", exc)
+        except (urllib.error.URLError, OSError, TimeoutError, ValueError) as exc:
+            logger.warning("Grafana Loki push failed: %s", sanitize_url(exc))
             return False

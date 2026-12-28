@@ -44,9 +44,11 @@ SERVER_ENV = {
     "host": "OSPF_MONITOR_HOST",
     "port": "OSPF_MONITOR_PORT",
     "poll_interval": "OSPF_MONITOR_POLL_INTERVAL",
+    "poll_cooldown": "OSPF_MONITOR_POLL_COOLDOWN",
 }
 DEFAULT_SERVER_HOST = "127.0.0.1"
 DEFAULT_SERVER_PORT = 8080
+DEFAULT_POLL_COOLDOWN = 10.0
 
 # The process ID is interpolated into CLI commands, so only a conservative character
 # set is accepted (numbers for IOS/Arista/Huawei, names for IOS-XR/NX-OS instance tags).
@@ -244,6 +246,8 @@ class ServerOptions:
     port: int = DEFAULT_SERVER_PORT
     #: Seconds between polls the server starts by itself; 0 = poll only when asked (``POST /api/poll``).
     poll_interval: int = 0
+    #: Minimum seconds between completed API-triggered polls (``POST /api/poll``); 0 disables cooldown.
+    poll_cooldown: float = DEFAULT_POLL_COOLDOWN
 
     @classmethod
     def from_settings(
@@ -254,8 +258,10 @@ class ServerOptions:
 
         Raises:
             ConfigError: If the section is not a mapping, the host is not a plausible host name or IP
-                address, the port is not 0-65535 or the interval is negative.
+                address, the port is not 0-65535 or the interval/cooldown is negative.
         """
+        import math
+
         section = (settings or {}).get("server")
         if section is None:
             section = {}
@@ -289,7 +295,19 @@ class ServerOptions:
             raise ConfigError(
                 "server.poll_interval must not be negative (0 = poll only on request)"
             )
-        return cls(host=host, port=chosen_port, poll_interval=interval)
+        try:
+            cooldown = float(pick("poll_cooldown", cls.poll_cooldown))
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(
+                f"server.poll_cooldown must be a number of seconds ({exc})"
+            ) from exc
+        if not math.isfinite(cooldown) or cooldown < 0:
+            raise ConfigError(
+                "server.poll_cooldown must be a finite non-negative number of seconds"
+            )
+        return cls(
+            host=host, port=chosen_port, poll_interval=interval, poll_cooldown=cooldown
+        )
 
 
 def parse_seed_hosts(text: str | None) -> list[str]:

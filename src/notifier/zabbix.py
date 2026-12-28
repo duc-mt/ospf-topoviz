@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from src.events import TopologyEvent
+from src.notifier.base import parse_bool
 
 logger = logging.getLogger("ospf_tracker.notifier.zabbix")
 
@@ -44,7 +45,7 @@ class ZabbixConfig:
     def from_dict(cls, data: dict[str, Any] | None) -> ZabbixConfig:
         data = data or {}
         return cls(
-            enabled=bool(data.get("enabled", False)),
+            enabled=parse_bool(data.get("enabled"), False),
             server=str(data.get("server") or "127.0.0.1"),
             port=int(data.get("port", 10051)),
             host=str(data.get("host") or "ospf-topoviz"),

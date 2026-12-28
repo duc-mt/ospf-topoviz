@@ -189,9 +189,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument(
         "--output",
         type=Path,
-        default=OUTPUT_IMAGE,
+        default=None,
         metavar="PATH",
-        help="diagram output path; file extension sets the format (png, svg, pdf, ...) (default: %(default)s)",
+        help=f"diagram output path; file extension sets the format (png, svg, pdf, ...) (default: {OUTPUT_IMAGE})",
     )
     ap.add_argument(
         "--layout",
@@ -564,21 +564,40 @@ def combined_source(result: PollResult) -> RawLSDB:
 
 def build_telegram_notifier(settings: dict | None = None) -> TelegramNotifier:
     """Build a TelegramNotifier instance from settings with env overrides."""
+    from src.notifier.base import alerting_master_disabled
+
     settings = settings or {}
     alerting_cfg = settings.get("alerting") or {}
+    if not isinstance(alerting_cfg, dict):
+        alerting_cfg = {}
     telegram_cfg_dict = (
-        alerting_cfg.get("telegram") if isinstance(alerting_cfg, dict) else {}
+        dict(alerting_cfg.get("telegram") or {})
+        if isinstance(alerting_cfg.get("telegram"), dict)
+        else {}
     )
-    if not isinstance(telegram_cfg_dict, dict):
-        telegram_cfg_dict = {}
 
-    if isinstance(alerting_cfg, dict):
-        for key in ("enabled", "min_severity", "cooldown_seconds"):
-            if key in alerting_cfg and key not in telegram_cfg_dict:
-                telegram_cfg_dict[key] = alerting_cfg[key]
+    for key in ("min_severity", "cooldown_seconds"):
+        if key in alerting_cfg and key not in telegram_cfg_dict:
+            telegram_cfg_dict[key] = alerting_cfg[key]
+    if alerting_master_disabled(alerting_cfg):
+        telegram_cfg_dict["enabled"] = False
+    elif "enabled" in alerting_cfg and "enabled" not in telegram_cfg_dict:
+        telegram_cfg_dict["enabled"] = alerting_cfg["enabled"]
+
+    if not telegram_cfg_dict.get("cooldown_state_path"):
+        telegram_cfg_dict["cooldown_state_path"] = DATA_DIR / ".telegram_cooldown.json"
 
     config = TelegramConfig.from_dict(telegram_cfg_dict)
     return TelegramNotifier(config)
+
+
+@dataclass
+class _AlertPayload:
+    settings: dict[str, Any]
+    diff: TopologyDiff
+    graph: Any
+    image_path: str | None
+    events: list[Any]
 
 
 def run(args: argparse.Namespace, notifier: TelegramNotifier | None = None) -> int:
@@ -689,17 +708,31 @@ def run(args: argparse.Namespace, notifier: TelegramNotifier | None = None) -> i
         raise PollBusyError(
             f"Another poll is already running (lock {lock.path}); this run was skipped"
         )
+    alert_payload: _AlertPayload | None = None
     try:
-        return _run_pipeline(args, notifier)
+        exit_code, alert_payload = _run_pipeline(args, notifier)
     finally:
         if lock is not None:
             lock.release()
 
+    # Dispatch notifications after releasing PollLock so slow I/O never stalls ingests or polls.
+    if alert_payload is not None and not args.dry_run:
+        dispatch_alerts(
+            alert_payload.settings,
+            alert_payload.diff,
+            alert_payload.graph,
+            image_path=alert_payload.image_path,
+            notifier=notifier,
+            events=alert_payload.events,
+        )
+    return exit_code
+
 
 def _run_pipeline(
     args: argparse.Namespace, notifier: TelegramNotifier | None = None
-) -> int:
+) -> tuple[int, _AlertPayload | None]:
     """Poll, parse, build the graph, report and draw once (``run`` holds the poll lock around this)."""
+    _ = notifier
     area = (
         parse_area_id(args.area) if args.area else None
     )  # fail before any SSH traffic
@@ -721,7 +754,7 @@ def _run_pipeline(
             print(
                 "\nTip: Run with '--init' to create a sample settings.yaml template.\n"
             )
-            return EXIT_ERROR
+            return EXIT_ERROR, None
         raise
 
     # Build every stage first so configuration/import problems surface before any SSH traffic.
@@ -739,8 +772,10 @@ def _run_pipeline(
     options = VisualOptions.from_settings(settings.get("visualization"))
     if args.theme:
         options = replace(options, theme=args.theme, theme_explicit=True)
+    explicit_output = args.output is not None
+    output_path = args.output if explicit_output else OUTPUT_IMAGE
     visualizer = TopologyVisualizer(
-        output_path=args.output, layout=args.layout, options=options
+        output_path=output_path, layout=args.layout, options=options
     )
 
     result = poller.poll()  # 1. Poll (+ parse each seed's output)
@@ -841,43 +876,45 @@ def _run_pipeline(
             f"network(s) of {graph.number_of_nodes()} nodes; links into other areas are not drawn)"
         )
     visualizer.scope = scope
-    if visualizer.interactive:
-        image = visualizer.render(view_graph, view_diff, trace=trace)
+    image = None
+    if args.dry_run and not explicit_output:
+        print("\n Diagram   : skipped (--dry-run; pass --output PATH to render)")
     else:
-        image = (
-            visualizer.render(view_graph, view_diff, highlight=trace.edges)
-            if trace
-            else visualizer.render(view_graph, view_diff)
-        )
-    print(f"\n Diagram   : {image}")
-    if not visualizer.interactive:
-        page = TopologyVisualizer(output_path=OUTPUT_HTML, options=visualizer.options)
-        page.scope = scope
-        print(f" Explorer  : {page.render(graph, diff, trace=trace)}")
+        if visualizer.interactive:
+            image = visualizer.render(view_graph, view_diff, trace=trace)
+        else:
+            image = (
+                visualizer.render(view_graph, view_diff, highlight=trace.edges)
+                if trace
+                else visualizer.render(view_graph, view_diff)
+            )
+        print(f"\n Diagram   : {image}")
+        if not visualizer.interactive and not args.dry_run:
+            page = TopologyVisualizer(
+                output_path=OUTPUT_HTML, options=visualizer.options
+            )
+            page.scope = scope
+            print(f" Explorer  : {page.render(graph, diff, trace=trace)}")
     print()
-
-    # 5. Dispatch alerts and event exporters if configured (never on --dry-run)
-    if not args.dry_run:
-        dispatch_alerts(
-            settings,
-            diff,
-            graph,
-            image_path=str(image) if image else None,
-            notifier=notifier,
-            events=engine.last_events,
-        )
 
     if args.dry_run:
         return (
             EXIT_FINDINGS
             if args.fail_on_findings and diff.critical_findings
             else EXIT_OK
-        )
+        ), None
+    alert_payload = _AlertPayload(
+        settings=settings,
+        diff=diff,
+        graph=graph,
+        image_path=str(image) if image else None,
+        events=list(engine.last_events),
+    )
     if not diff.baseline_updated:
-        return EXIT_SUSPECT
+        return EXIT_SUSPECT, alert_payload
     return (
         EXIT_FINDINGS if args.fail_on_findings and diff.critical_findings else EXIT_OK
-    )
+    ), alert_payload
 
 
 def serve(args: argparse.Namespace, notifier: TelegramNotifier | None = None) -> int:
@@ -907,6 +944,7 @@ def serve(args: argparse.Namespace, notifier: TelegramNotifier | None = None) ->
         options=VisualOptions.from_settings(settings.get("visualization")),
         poll_fn=poll_once,
         poll_interval=options.poll_interval,
+        poll_cooldown=options.poll_cooldown,
         settings=settings,
         notifier=notifier,
     )
@@ -995,18 +1033,45 @@ def build_parsed_topology(
     )
 
 
+def _dispatch_failure_alert(
+    settings: dict[str, Any],
+    notifier: TelegramNotifier | None,
+    *,
+    title: str,
+    message: str,
+    hint: str,
+) -> None:
+    """Dispatch a critical pipeline failure alert across Telegram and webhooks."""
+    if not settings and notifier is None:
+        return
+    from src.notifier.dispatcher import NotifierDispatcher
+
+    dispatcher = NotifierDispatcher.from_settings(
+        settings, telegram=notifier, state_dir=DATA_DIR
+    )
+    if dispatcher.has_alert_sinks():
+        dispatcher.dispatch_alert(
+            title=title,
+            message=message,
+            level="critical",
+            metadata={"hint": hint},
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
     )
+    raw_settings: dict[str, Any] = {}
     notifier: TelegramNotifier | None = None
     try:
         try:
             raw_settings = load_settings(args.config, required=False)
             notifier = build_telegram_notifier(raw_settings)
         except (ConfigError, OSError):
+            raw_settings = {}
             notifier = None
 
         return run(args, notifier=notifier)
@@ -1017,13 +1082,13 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_ERROR
     except TrackerError as exc:
         logger.error("%s", exc)
-        if notifier and notifier.config.enabled:
-            notifier.send_alert(
-                title="OSPF Pipeline Aborted",
-                message=str(exc),
-                level="critical",
-                metadata={"hint": "Tracker error encountered during execution."},
-            )
+        _dispatch_failure_alert(
+            raw_settings,
+            notifier,
+            title="OSPF Pipeline Aborted",
+            message=str(exc),
+            hint="Tracker error encountered during execution.",
+        )
         return EXIT_ERROR
     except KeyboardInterrupt:
         logger.error("Interrupted")
@@ -1032,13 +1097,13 @@ def main(argv: list[str] | None = None) -> int:
         Exception
     ) as exc:  # last-resort guard: log the traceback, return a clean failure code
         logger.exception("Unexpected error")
-        if notifier and notifier.config.enabled:
-            notifier.send_alert(
-                title="OSPF Pipeline Crash",
-                message=f"Unexpected fatal error: {exc}",
-                level="critical",
-                metadata={"hint": "Check stack trace in logs or journalctl."},
-            )
+        _dispatch_failure_alert(
+            raw_settings,
+            notifier,
+            title="OSPF Pipeline Crash",
+            message=f"Unexpected fatal error: {exc}",
+            hint="Check stack trace in logs or journalctl.",
+        )
         return EXIT_UNEXPECTED
 
 

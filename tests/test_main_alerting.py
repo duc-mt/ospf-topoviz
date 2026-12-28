@@ -534,3 +534,231 @@ def test_dispatch_alerts_distinguishes_dry_run_from_guard_tripped() -> None:
     kwargs = mock_notifier.send_alert.call_args.kwargs
     assert kwargs.get("level") == "critical"
     assert "guard threshold tripped" in kwargs.get("message", "")
+
+
+def test_main_crash_and_abort_dispatch_to_webhooks_via_dispatcher(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import yaml
+
+    from src.notifier.webhook import WebhookNotifier
+
+    monkeypatch.delenv("TELEGRAM_ENABLED", raising=False)
+    cfg = tmp_path / "settings.yaml"
+    cfg.write_text(
+        yaml.safe_dump(
+            {
+                "alerting": {
+                    "enabled": True,
+                    "telegram": {"enabled": False},
+                    "webhooks": [
+                        {
+                            "name": "noc",
+                            "enabled": True,
+                            "url": "https://hooks.example.test/1",
+                            "events": ["link_down"],
+                        }
+                    ],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    sent: list[dict] = []
+
+    def fake_send(self, title, message, level="warning", **kwargs):
+        sent.append({"title": title, "message": message, "level": level})
+        return True
+
+    monkeypatch.setattr(WebhookNotifier, "send_alert", fake_send)
+
+    def fail_tracker(args, notifier=None):
+        raise TrackerError("seed down")
+
+    monkeypatch.setattr(cli, "run", fail_tracker)
+    assert cli.main(["--config", str(cfg), "--dry-run"]) == cli.EXIT_ERROR
+
+    def fail_crash(args, notifier=None):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(cli, "run", fail_crash)
+    assert cli.main(["--config", str(cfg), "--dry-run"]) == cli.EXIT_UNEXPECTED
+
+    assert len(sent) == 2
+    assert sent[0]["title"] == "OSPF Pipeline Aborted"
+    assert sent[0]["level"] == "critical"
+    assert sent[1]["title"] == "OSPF Pipeline Crash"
+    assert sent[1]["level"] == "critical"
+
+
+def test_build_telegram_notifier_respects_master_toggle_and_does_not_mutate_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from copy import deepcopy
+
+    monkeypatch.delenv("TELEGRAM_ENABLED", raising=False)
+    settings = {
+        "alerting": {
+            "enabled": False,
+            "min_severity": "critical",
+            "cooldown_seconds": 60,
+            "telegram": {"enabled": True, "bot_token": "t", "chat_id": "1"},
+        }
+    }
+    original = deepcopy(settings)
+    tg = cli.build_telegram_notifier(settings)
+    assert tg.config.enabled is False
+    assert settings == original
+
+    settings2 = {
+        "alerting": {
+            "enabled": True,
+            "min_severity": "critical",
+            "telegram": {},
+        }
+    }
+    cli.build_telegram_notifier(settings2)
+    assert settings2["alerting"]["telegram"] == {}
+
+
+def test_dry_run_without_output_does_not_overwrite_live_html_or_image(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = tmp_path / "settings.yaml"
+    cfg.write_text("alerting:\n  enabled: false\n", encoding="utf-8")
+    live_html = tmp_path / "live.html"
+    live_img = tmp_path / "live.png"
+    live_html.write_text("LIVE HTML", encoding="utf-8")
+    live_img.write_bytes(b"LIVE PNG")
+    monkeypatch.setattr(cli, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(cli, "OUTPUT_HTML", live_html)
+    monkeypatch.setattr(cli, "OUTPUT_IMAGE", live_img)
+
+    rc = cli.run(
+        cli.parse_args(["--config", str(cfg), "--replay", "samples/vyos", "--dry-run"])
+    )
+    assert rc == cli.EXIT_OK
+    assert live_html.read_text(encoding="utf-8") == "LIVE HTML"
+    assert live_img.read_bytes() == b"LIVE PNG"
+
+
+def test_dry_run_with_explicit_png_output_does_not_overwrite_live_html(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = tmp_path / "settings.yaml"
+    cfg.write_text("alerting:\n  enabled: false\n", encoding="utf-8")
+    live_html = tmp_path / "live.html"
+    preview_png = tmp_path / "preview.png"
+    live_html.write_text("LIVE HTML", encoding="utf-8")
+    monkeypatch.setattr(cli, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(cli, "OUTPUT_HTML", live_html)
+
+    real_render = cli.TopologyVisualizer.render
+
+    def fake_render(self, graph, diff, highlight=None, **kw):
+        if self.interactive:
+            return real_render(self, graph, diff, highlight, **kw)
+        self.output_path.write_bytes(b"PREVIEW PNG")
+        return self.output_path
+
+    monkeypatch.setattr(cli.TopologyVisualizer, "render", fake_render)
+
+    rc = cli.run(
+        cli.parse_args(
+            [
+                "--config",
+                str(cfg),
+                "--replay",
+                "samples/vyos",
+                "--dry-run",
+                "--output",
+                str(preview_png),
+            ]
+        )
+    )
+    assert rc == cli.EXIT_OK
+    assert preview_png.read_bytes() == b"PREVIEW PNG"
+    assert live_html.read_text(encoding="utf-8") == "LIVE HTML"
+
+
+def test_dry_run_with_explicit_html_output_writes_only_explicit_path(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = tmp_path / "settings.yaml"
+    cfg.write_text("alerting:\n  enabled: false\n", encoding="utf-8")
+    live_html = tmp_path / "live.html"
+    preview_html = tmp_path / "preview.html"
+    live_html.write_text("LIVE HTML", encoding="utf-8")
+    monkeypatch.setattr(cli, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(cli, "OUTPUT_HTML", live_html)
+
+    rc = cli.run(
+        cli.parse_args(
+            [
+                "--config",
+                str(cfg),
+                "--replay",
+                "samples/vyos",
+                "--dry-run",
+                "--output",
+                str(preview_html),
+            ]
+        )
+    )
+    assert rc == cli.EXIT_OK
+    assert preview_html.is_file() and "<!DOCTYPE html>" in preview_html.read_text(
+        encoding="utf-8"
+    )
+    assert live_html.read_text(encoding="utf-8") == "LIVE HTML"
+
+
+def test_cli_dispatches_alerts_after_releasing_poll_lock(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.poller import PollLock
+
+    cfg = tmp_path / "settings.yaml"
+    cfg.write_text("alerting:\n  enabled: true\n", encoding="utf-8")
+    data_dir = tmp_path / "data"
+    monkeypatch.setattr(cli, "DATA_DIR", data_dir)
+    monkeypatch.setattr(cli, "OUTPUT_HTML", tmp_path / "live.html")
+    monkeypatch.setattr(cli, "OUTPUT_IMAGE", tmp_path / "live.png")
+
+    observed: list[tuple[bool, bool]] = []
+    notifier = MagicMock(spec=TelegramNotifier)
+    notifier.config = TelegramConfig(
+        enabled=True,
+        bot_token="test_tok",
+        chat_id="123456",
+        min_severity="info",
+    )
+
+    def send_check(**kwargs) -> bool:
+        lock_path = data_dir / ".poll.lock"
+        held = PollLock.is_held(lock_path)
+        probe = PollLock(lock_path)
+        acquired = probe.acquire()
+        if acquired:
+            probe.release()
+        observed.append((held, acquired))
+        return True
+
+    notifier.send_alert.side_effect = send_check
+
+    rc = cli.run(
+        cli.parse_args(
+            [
+                "--config",
+                str(cfg),
+                "--replay",
+                "samples/vyos",
+                "--output",
+                str(tmp_path / "topology.html"),
+            ]
+        ),
+        notifier=notifier,
+    )
+    assert rc == cli.EXIT_OK
+    assert len(observed) == 1
+    assert observed[0] == (False, True)

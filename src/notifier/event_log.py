@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from src.events import TopologyEvent
+from src.notifier.base import parse_bool
 
 logger = logging.getLogger("ospf_tracker.notifier.event_log")
 
@@ -25,7 +26,7 @@ class EventLogConfig:
     def from_dict(cls, data: dict[str, Any] | None) -> EventLogConfig:
         data = data or {}
         return cls(
-            enabled=bool(data.get("enabled", False)),
+            enabled=parse_bool(data.get("enabled"), False),
             path=Path(data.get("path") or "data/events.jsonl"),
         )
 

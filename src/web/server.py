@@ -31,10 +31,12 @@ import contextlib
 import ipaddress
 import json
 import logging
+import math
 import queue
 import re
 import socket
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -48,7 +50,7 @@ from urllib.parse import parse_qs, urlsplit
 import networkx as nx
 
 from src import TrackerError, __version__
-from src.config import DEFAULT_SERVER_HOST, DEFAULT_SERVER_PORT
+from src.config import DEFAULT_POLL_COOLDOWN, DEFAULT_SERVER_HOST, DEFAULT_SERVER_PORT
 from src.correlation import trace_prefix
 from src.explorer import build_scene
 from src.graph_engine import (
@@ -171,6 +173,14 @@ class EventBroker:
                 q.put_nowait(None)
 
 
+class PollCooldownError(Exception):
+    """Raised when an API poll trigger arrives during the post-poll cooldown window."""
+
+    def __init__(self, retry_after: int) -> None:
+        super().__init__(f"poll cooldown active; retry after {retry_after}s")
+        self.retry_after = retry_after
+
+
 # ============================================================ polling
 class PollCoordinator:
     """Starts polls in the background and remembers how the last one went.
@@ -185,10 +195,13 @@ class PollCoordinator:
         poll_fn: Callable[[], int] | None,
         lock_path: str | Path,
         on_complete: Callable[[], None] | None = None,
+        poll_cooldown: float = DEFAULT_POLL_COOLDOWN,
     ) -> None:
         self._poll_fn = poll_fn
         self._lock_path = Path(lock_path)
         self._on_complete = on_complete
+        self._poll_cooldown = max(0.0, float(poll_cooldown))
+        self._last_api_finished_mono: float | None = None
         self._guard = threading.Lock()
         self._running = False
         self._last: dict[str, Any] | None = None
@@ -208,22 +221,39 @@ class PollCoordinator:
                 "last": dict(self._last) if self._last else None,
             }
 
-    def trigger(self, reason: str = "api") -> bool:
+    def trigger(self, reason: str = "api", *, enforce_cooldown: bool = False) -> bool:
         """Start one poll in a background thread; False if a poll is already running.
 
         Raises:
             RuntimeError: If the server has no poll function.
+            PollCooldownError: If ``enforce_cooldown`` is True and the cooldown window is active.
         """
         if self._poll_fn is None:
             raise RuntimeError("no poll function configured")
         with self._guard:
             if self._running or PollLock.is_held(self._lock_path):
                 return False
+            if (
+                enforce_cooldown
+                and self._poll_cooldown > 0
+                and self._last_api_finished_mono is not None
+            ):
+                remaining = self._poll_cooldown - (
+                    time.monotonic() - self._last_api_finished_mono
+                )
+                if remaining > 0:
+                    raise PollCooldownError(max(1, math.ceil(remaining)))
             self._running = True
-        self._thread = threading.Thread(
+        thread = threading.Thread(
             target=self._work, args=(reason,), name="poll", daemon=True
         )
-        self._thread.start()
+        self._thread = thread
+        try:
+            thread.start()
+        except Exception:
+            with self._guard:
+                self._running = False
+            raise
         return True
 
     def wait(self, timeout: float | None = None) -> None:
@@ -260,6 +290,8 @@ class PollCoordinator:
             with self._guard:
                 self._running = False
                 self._last = outcome
+                if reason == "api":
+                    self._last_api_finished_mono = time.monotonic()
             if self._on_complete is not None:
                 try:
                     self._on_complete()
@@ -307,6 +339,7 @@ class WebApp:
         settings: dict[str, Any] | None = None,
         notifier: Any = None,
         dispatcher: Any = None,
+        poll_cooldown: float | None = None,
     ) -> None:
         from src.config import maxage_lsa_age, stale_lsa_age
         from src.notifier.dispatcher import NotifierDispatcher
@@ -346,7 +379,7 @@ class WebApp:
             notifier is not None or self.settings.get("alerting")
         ):
             dispatcher = NotifierDispatcher.from_settings(
-                self.settings, telegram=notifier
+                self.settings, telegram=notifier, state_dir=self.data_dir
             )
 
         self.ingest = IngestCoordinator(
@@ -360,8 +393,21 @@ class WebApp:
             maxage_age=maxage_lsa_age(self.settings, DEFAULT_MAXAGE_IGNORE_AGE),
             on_render=self._render_explorer_html,
         )
+        server_cfg = (
+            self.settings.get("server")
+            if isinstance(self.settings.get("server"), dict)
+            else {}
+        )
+        effective_cooldown = (
+            poll_cooldown
+            if poll_cooldown is not None
+            else float(server_cfg.get("poll_cooldown", DEFAULT_POLL_COOLDOWN))
+        )
         self.coordinator = PollCoordinator(
-            poll_fn, self.data_dir / ".poll.lock", on_complete=self._notify_poll_done
+            poll_fn,
+            self.data_dir / ".poll.lock",
+            on_complete=self._notify_poll_done,
+            poll_cooldown=effective_cooldown,
         )
         self.scheduler: PollScheduler | None = None
         self._scenes: OrderedDict[str, dict[str, Any]] = OrderedDict()
@@ -409,6 +455,16 @@ class WebApp:
                 )
                 response.headers["Allow"] = "POST"
                 return response
+            if path == "/api/poll":
+                if method == "POST":
+                    return self._poll(query, headers or {})
+                response = self._error(
+                    HTTPStatus.METHOD_NOT_ALLOWED,
+                    f"{method} is not allowed here; use POST",
+                    path,
+                )
+                response.headers["Allow"] = "POST"
+                return response
             return self._route(method, path, query)
         except ApiError as exc:
             return self._error(exc.status, exc.message, path)
@@ -439,7 +495,6 @@ class WebApp:
             (re.compile(r"/api/events"), "GET", self._events_list),
             (re.compile(r"/api/events/histogram"), "GET", self._events_histogram),
             (re.compile(r"/api/trace"), "GET", self._trace),
-            (re.compile(r"/api/poll"), "POST", self._poll),
             (re.compile(r"/metrics"), "GET", self._metrics),
         ]
         allowed: set[str] = set()
@@ -741,6 +796,47 @@ class WebApp:
             "text/plain; version=0.0.4; charset=utf-8",
         )
 
+    @staticmethod
+    def _check_same_origin(lower_headers: dict[str, str], *, action: str) -> None:
+        sec_fetch_site = lower_headers.get("sec-fetch-site")
+        if sec_fetch_site is not None and sec_fetch_site.strip().lower() not in (
+            "same-origin",
+            "none",
+        ):
+            raise ApiError(
+                HTTPStatus.FORBIDDEN,
+                f"cross-site {action} requests are not allowed",
+            )
+        req_host = (lower_headers.get("host") or "").strip().lower()
+        origin = (lower_headers.get("origin") or "").strip()
+        if origin:
+            parsed_origin = urlsplit(origin)
+            if (
+                origin.lower() == "null"
+                or parsed_origin.scheme not in ("http", "https")
+                or not parsed_origin.netloc
+                or not req_host
+                or parsed_origin.netloc.lower() != req_host
+            ):
+                raise ApiError(
+                    HTTPStatus.FORBIDDEN,
+                    f"cross-origin {action} requests are not allowed",
+                )
+            return
+        referer = (lower_headers.get("referer") or "").strip()
+        if referer:
+            parsed_ref = urlsplit(referer)
+            if (
+                parsed_ref.scheme not in ("http", "https")
+                or not parsed_ref.netloc
+                or not req_host
+                or parsed_ref.netloc.lower() != req_host
+            ):
+                raise ApiError(
+                    HTTPStatus.FORBIDDEN,
+                    f"cross-origin {action} requests are not allowed",
+                )
+
     def _ingest_lsdb(
         self, body: bytes, headers: dict[str, str], client_host: str
     ) -> Response:
@@ -756,30 +852,7 @@ class WebApp:
                 HTTPStatus.UNAUTHORIZED,
                 "unauthorized: valid Bearer token required",
             )
-        sec_fetch_site = lower_headers.get("sec-fetch-site")
-        if sec_fetch_site is not None and sec_fetch_site.strip().lower() not in (
-            "same-origin",
-            "none",
-        ):
-            raise ApiError(
-                HTTPStatus.FORBIDDEN,
-                "cross-site ingest requests are not allowed",
-            )
-        origin = (lower_headers.get("origin") or "").strip()
-        if origin:
-            parsed_origin = urlsplit(origin)
-            req_host = (lower_headers.get("host") or "").strip().lower()
-            if (
-                origin.lower() == "null"
-                or parsed_origin.scheme not in ("http", "https")
-                or not parsed_origin.netloc
-                or not req_host
-                or parsed_origin.netloc.lower() != req_host
-            ):
-                raise ApiError(
-                    HTTPStatus.FORBIDDEN,
-                    "cross-origin ingest requests are not allowed",
-                )
+        self._check_same_origin(lower_headers, action="ingest")
         media_type = (
             (lower_headers.get("content-type") or "").split(";", 1)[0].strip().lower()
         )
@@ -805,12 +878,25 @@ class WebApp:
         status = HTTPStatus.ACCEPTED if result.get("queued") else HTTPStatus.OK
         return ok(result, status)
 
-    def _poll(self, _query: dict[str, list[str]]) -> Response:
+    def _poll(self, _query: dict[str, list[str]], headers: dict[str, str]) -> Response:
+        lower_headers = {k.lower(): v for k, v in headers.items()}
+        self._check_same_origin(lower_headers, action="poll")
         if not self.coordinator.configured:
             raise ApiError(
                 HTTPStatus.NOT_IMPLEMENTED, "this server was started without a poller"
             )
-        if not self.coordinator.trigger("api"):
+        try:
+            started = self.coordinator.trigger("api", enforce_cooldown=True)
+        except PollCooldownError as exc:
+            return json_response(
+                HTTPStatus.TOO_MANY_REQUESTS,
+                {
+                    "status": "error",
+                    "error": f"poll cooldown active; retry after {exc.retry_after}s",
+                },
+                headers={"Retry-After": str(exc.retry_after)},
+            )
+        if not started:
             raise ApiError(HTTPStatus.CONFLICT, "a poll is already running")
         return ok(
             {"started": True, "poll": self.coordinator.snapshot()}, HTTPStatus.ACCEPTED
@@ -933,6 +1019,7 @@ def create_server(
     options: VisualOptions | None = None,
     poll_fn: Callable[[], int] | None = None,
     poll_interval: float = 0,
+    poll_cooldown: float | None = None,
     settings: dict[str, Any] | None = None,
     notifier: Any = None,
     dispatcher: Any = None,
@@ -946,6 +1033,7 @@ def create_server(
         options: Look-and-feel of the scenes drawn for past runs.
         poll_fn: What ``POST /api/poll`` runs (it should return an exit code); ``None`` = no polling.
         poll_interval: Seconds between polls the server starts itself (0 = only on request).
+        poll_cooldown: Minimum seconds between completed API-triggered polls (``None`` uses settings/default).
         settings: Optional application settings dict (used for ``realtime.ingest`` and ``alerting``).
         notifier: Optional pre-built TelegramNotifier instance.
         dispatcher: Optional pre-built NotifierDispatcher instance.
@@ -966,6 +1054,7 @@ def create_server(
         settings=settings,
         notifier=notifier,
         dispatcher=dispatcher,
+        poll_cooldown=poll_cooldown,
     )
     try:
         v6 = ipaddress.ip_address(host).version == 6

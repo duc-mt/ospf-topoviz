@@ -53,11 +53,19 @@ def sample_topology() -> dict:
 class Site:
     """A WebApp over a temp data directory, with helpers to call it and to feed its history."""
 
-    def __init__(self, tmp_path: Path, poll_fn=None) -> None:
+    def __init__(
+        self,
+        tmp_path: Path,
+        poll_fn=None,
+        *,
+        poll_cooldown: float | None = None,
+    ) -> None:
         self.data = tmp_path / "data"
         self.page = tmp_path / "output" / "topology.html"
         self.engine = GraphEngine(self.data)
-        self.app = WebApp(self.data, self.page, poll_fn=poll_fn)
+        self.app = WebApp(
+            self.data, self.page, poll_fn=poll_fn, poll_cooldown=poll_cooldown
+        )
 
     def call(self, method: str, target: str):
         response = self.app.handle(method, target)
@@ -363,7 +371,7 @@ def test_a_poll_runs_in_the_background_and_a_second_one_is_refused_meanwhile(tmp
         release.wait(5)
         return 0
 
-    site = Site(tmp_path, poll_fn=slow_poll)
+    site = Site(tmp_path, poll_fn=slow_poll, poll_cooldown=0)
     status, body = site.call("POST", "/api/poll")
     assert status == 202 and body["data"]["started"] is True
     assert started.wait(5)
@@ -396,7 +404,7 @@ def test_a_poll_that_fails_is_reported_and_the_server_carries_on(tmp_path):
             raise result
         return result
 
-    site = Site(tmp_path, poll_fn=poll)
+    site = Site(tmp_path, poll_fn=poll, poll_cooldown=0)
     seen = []
     for _ in range(3):
         assert site.call("POST", "/api/poll")[0] == 202
@@ -816,3 +824,80 @@ def test_api_events_stream_delivers_sse_on_publish(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_poll_rejects_cross_origin_and_cross_site_csrf_requests(tmp_path):
+    calls = []
+    site = Site(tmp_path, poll_fn=lambda: calls.append(1) or 0)
+    bad_headers = (
+        {"Host": "127.0.0.1:8080", "Origin": "https://evil.example"},
+        {"Host": "127.0.0.1:8080", "Origin": "null"},
+        {"Origin": "http://127.0.0.1:8080"},
+        {"Host": "127.0.0.1:8080", "Sec-Fetch-Site": "cross-site"},
+        {"Host": "127.0.0.1:8080", "Sec-Fetch-Site": "same-site"},
+        {"Host": "127.0.0.1:8080", "Referer": "https://evil.example/page"},
+    )
+    for hdrs in bad_headers:
+        resp = site.app.handle("POST", "/api/poll", headers=hdrs)
+        assert resp.status == 403, f"expected 403 for {hdrs}, got {resp.status}"
+    assert calls == []
+
+    same_origin = site.app.handle(
+        "POST",
+        "/api/poll",
+        headers={
+            "Host": "127.0.0.1:8080",
+            "Origin": "http://127.0.0.1:8080",
+            "Sec-Fetch-Site": "same-origin",
+        },
+    )
+    assert same_origin.status == 202
+    site.app.coordinator.wait(5)
+    assert len(calls) == 1
+
+
+def test_poll_enforces_cooldown_after_completion_and_returns_429_with_retry_after(
+    tmp_path,
+):
+    calls = []
+    site = Site(tmp_path, poll_fn=lambda: calls.append(1) or 0)
+    assert site.app.handle("POST", "/api/poll").status == 202
+    site.app.coordinator.wait(5)
+
+    throttled = site.app.handle("POST", "/api/poll")
+    assert throttled.status == 429
+    retry_after = throttled.headers.get("Retry-After", "")
+    assert retry_after.isdigit() and int(retry_after) >= 1
+    assert len(calls) == 1
+
+    short_site = Site(
+        tmp_path / "short", poll_fn=lambda: calls.append(2) or 0, poll_cooldown=0.1
+    )
+    assert short_site.app.handle("POST", "/api/poll").status == 202
+    short_site.app.coordinator.wait(5)
+    assert short_site.app.handle("POST", "/api/poll").status == 429
+    time.sleep(0.15)
+    assert short_site.app.handle("POST", "/api/poll").status == 202
+    short_site.app.coordinator.wait(5)
+
+
+def test_server_options_parses_and_validates_poll_cooldown(monkeypatch):
+    for key in (
+        "OSPF_MONITOR_HOST",
+        "OSPF_MONITOR_PORT",
+        "OSPF_MONITOR_POLL_INTERVAL",
+        "OSPF_MONITOR_POLL_COOLDOWN",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    assert (
+        ServerOptions.from_settings({"server": {"poll_cooldown": 30}}).poll_cooldown
+        == 30.0
+    )
+    monkeypatch.setenv("OSPF_MONITOR_POLL_COOLDOWN", "5.5")
+    assert (
+        ServerOptions.from_settings({"server": {"poll_cooldown": 30}}).poll_cooldown
+        == 5.5
+    )
+    monkeypatch.delenv("OSPF_MONITOR_POLL_COOLDOWN", raising=False)
+    with pytest.raises(ConfigError):
+        ServerOptions.from_settings({"server": {"poll_cooldown": -1}})
