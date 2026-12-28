@@ -486,7 +486,7 @@ def test_cli_pipeline_wires_seeds_tags_router_id_and_prints_area_coverage(
     class _FakePoller:
         mode = "merge"
         require_all = False
-        pollers = []
+        pollers = ()
 
         def poll(self):
             return PollResult(mode="merge", seeds=[ok_seed, failed_seed])
