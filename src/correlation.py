@@ -1282,87 +1282,178 @@ def max_metric_findings(graph: nx.DiGraph) -> list[Finding]:
     return findings
 
 
+def _active_non_attachment_srlgs_and_mult(
+    attrs: dict[str, Any], area: str | None
+) -> tuple[frozenset[int], int] | None:
+    """Return ``(fatal_srlgs, min_metric_link_count)`` for active parallel links in ``area``.
+
+    An SRLG brings down the directed edge only when every active lowest-metric link carries it.
+    """
+    primary_area = attrs.get("area")
+    candidates: list[tuple[int, set[int]]] = []
+    if area is None or primary_area == area:
+        metric = attrs.get("metric")
+        if _is_valid_metric(metric):
+            candidates.append((metric, set((attrs.get("te") or {}).get("srlgs") or ())))
+    for parallel in attrs.get("parallel_links") or ():
+        p_area = parallel.get("area") or primary_area
+        if area is None or p_area == area:
+            p_metric = parallel.get("metric")
+            if _is_valid_metric(p_metric):
+                candidates.append(
+                    (p_metric, set((parallel.get("te") or {}).get("srlgs") or ()))
+                )
+    if not candidates:
+        return None
+    min_metric = min(m for m, _ in candidates)
+    active = [s for m, s in candidates if m == min_metric]
+    fatal = frozenset(set.intersection(*active)) if active else frozenset()
+    return fatal, len(active)
+
+
+def _active_edge_srlgs_and_mult(
+    graph: nx.DiGraph, u: str, v: str, area: str | None
+) -> tuple[frozenset[int], int] | None:
+    """Return ``(fatal_srlgs, multiplicity)`` for directed edge ``(u, v)`` within ``area``."""
+    attrs = graph.edges.get((u, v))
+    if attrs is None or attrs.get("link_state") == "one-way":
+        return None
+    if attrs.get("link_type") == "attachment":
+        if (area is not None and attrs.get("area") != area) or not _is_valid_metric(
+            attrs.get("metric")
+        ):
+            return None
+        direct = set((attrs.get("te") or {}).get("srlgs") or ())
+        if (v, u) in graph.edges:
+            rev = graph.edges[v, u]
+            if rev.get("link_type") != "attachment":
+                rev_info = _active_non_attachment_srlgs_and_mult(rev, area)
+                if rev_info is not None:
+                    direct |= rev_info[0]
+        return frozenset(direct), 1
+    return _active_non_attachment_srlgs_and_mult(attrs, area)
+
+
+def _count_ecmp_paths(
+    target: str,
+    preds: dict[str, set[str]],
+    edge_info: dict[tuple[str, str], tuple[frozenset[int], int]],
+    memo: dict[str, int],
+    visiting: set[str],
+) -> int:
+    if target in memo:
+        return memo[target]
+    if target in visiting:
+        return 0
+    visiting.add(target)
+    total = 0
+    for pred in preds.get(target) or ():
+        _fs, mult = edge_info.get((pred, target), (frozenset(), 1))
+        total += _count_ecmp_paths(pred, preds, edge_info, memo, visiting) * mult
+    visiting.remove(target)
+    memo[target] = total
+    return total
+
+
 def srlg_findings(graph: nx.DiGraph) -> list[Finding]:
     """Emit warnings when every equal-cost path between a router and destination shares a common SRLG ID."""
+    areas_with_srlgs: set[str | None] = set()
+    for _u, _v, attrs in graph.edges(data=True):
+        if (attrs.get("te") or {}).get("srlgs"):
+            areas_with_srlgs.add(attrs.get("area"))
+        primary_area = attrs.get("area")
+        for parallel in attrs.get("parallel_links") or ():
+            if (parallel.get("te") or {}).get("srlgs"):
+                areas_with_srlgs.add(parallel.get("area") or primary_area)
+    if not areas_with_srlgs:
+        return []
+
     findings: list[Finding] = []
-    routers = sorted(
-        (n for n, d in graph.nodes(data=True) if d.get("type") == "router"),
-        key=node_sort_key,
-    )
-    if not routers:
-        return findings
-
-    def edge_srlgs(u: str, v: str) -> set[int]:
-        attrs = graph.edges.get((u, v)) or {}
-        vals = set((attrs.get("te") or {}).get("srlgs") or ())
-        for p in attrs.get("parallel_links") or ():
-            vals.update((p.get("te") or {}).get("srlgs") or ())
-        if attrs.get("link_type") == "attachment" and (v, u) in graph.edges:
-            rev = graph.edges[v, u]
-            vals.update((rev.get("te") or {}).get("srlgs") or ())
-        return vals
-
-    def ecmp_paths(
-        preds: dict[str, set[str]], src: str, dst: str, limit: int = 16
-    ) -> list[list[str]]:
-        out: list[list[str]] = []
-
-        def walk(cur: str, tail: list[str]) -> None:
-            if len(out) >= limit:
-                return
-            if cur == src:
-                out.append([src, *tail])
-                return
-            for p in sorted(preds.get(cur) or (), key=node_sort_key):
-                if p not in tail:
-                    walk(p, [cur, *tail])
-
-        walk(dst, [])
-        return out
-
     seen_keys: set[tuple[str, str, tuple[int, ...]]] = set()
-    for src in routers:
-        res = spf(graph, src)
-        for dst in sorted(res.dist, key=node_sort_key):
-            if dst == src or graph.nodes[dst].get("type") != "router":
+    for area in sorted(areas_with_srlgs, key=lambda a: "" if a is None else str(a)):
+        edge_info: dict[tuple[str, str], tuple[frozenset[int], int]] = {}
+        area_srlgs: set[int] = set()
+        for u, v in graph.edges():
+            info = _active_edge_srlgs_and_mult(graph, u, v, area)
+            if info is not None:
+                edge_info[(u, v)] = info
+                area_srlgs |= info[0]
+        if not area_srlgs:
+            continue
+
+        area_routers = sorted(
+            {u for u, _v in edge_info if graph.nodes[u].get("type") == "router"},
+            key=node_sort_key,
+        )
+        for src in area_routers:
+            res = spf(graph, src, area)
+            dag_succs: dict[str, list[tuple[str, frozenset[int]]]] = {}
+            dag_srlgs: set[int] = set()
+            for v, preds in res.preds.items():
+                for u in preds:
+                    fs, _mult = edge_info.get((u, v), (frozenset(), 1))
+                    dag_succs.setdefault(u, []).append((v, fs))
+                    dag_srlgs |= fs
+            if not dag_srlgs:
                 continue
-            paths = ecmp_paths(res.preds, src, dst)
-            if len(paths) < 2:
+
+            memo: dict[str, int] = {src: 1}
+            visiting: set[str] = set()
+            ecmp_targets: list[tuple[str, int]] = []
+            for dst in sorted(res.dist, key=node_sort_key):
+                if dst == src or graph.nodes[dst].get("type") != "router":
+                    continue
+                ecmp_n = _count_ecmp_paths(dst, res.preds, edge_info, memo, visiting)
+                if ecmp_n >= 2:
+                    ecmp_targets.append((dst, ecmp_n))
+            if not ecmp_targets:
                 continue
-            path_srlg_sets: list[set[int]] = []
-            for p in paths:
-                ps: set[int] = set()
-                for u, v in pairwise(p):
-                    ps |= edge_srlgs(u, v)
-                path_srlg_sets.append(ps)
-            if not path_srlg_sets or any(not ps for ps in path_srlg_sets):
-                continue
-            shared = sorted(set.intersection(*path_srlg_sets))
-            if not shared:
-                continue
-            key = (src, dst, tuple(shared))
-            if key in seen_keys:
-                continue
-            seen_keys.add(key)
-            srlg_txt = ", ".join(str(s) for s in shared)
-            findings.append(
-                Finding(
-                    category="route",
-                    kind=SRLG_SHARED_RISK,
-                    severity=WARNING,
-                    router=src,
-                    subject=dst,
-                    message=(
-                        f"{src} -> {dst} has {len(paths)} ECMP paths sharing SRLG [{srlg_txt}]: "
-                        "a single shared-risk failure drops all equal-cost paths"
-                    ),
-                    hint=(
-                        "diverse routing check: separate ECMP links onto different SRLGs/fiber ducts "
-                        "or verify backup convergence"
-                    ),
-                    data={"shared_srlgs": shared, "ecmp_paths": len(paths)},
+
+            shared_by_dst: dict[str, list[int]] = {}
+            for srlg_id in sorted(dag_srlgs):
+                reachable: set[str] = {src}
+                stack = [src]
+                while stack:
+                    cur = stack.pop()
+                    for nxt, fatal in dag_succs.get(cur) or ():
+                        if srlg_id in fatal or nxt in reachable:
+                            continue
+                        reachable.add(nxt)
+                        stack.append(nxt)
+                for dst, _ecmp_n in ecmp_targets:
+                    if dst not in reachable:
+                        shared_by_dst.setdefault(dst, []).append(srlg_id)
+
+            for dst, ecmp_n in ecmp_targets:
+                shared = shared_by_dst.get(dst)
+                if not shared:
+                    continue
+                key = (src, dst, tuple(shared))
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                srlg_txt = ", ".join(str(s) for s in shared)
+                data: dict[str, Any] = {"shared_srlgs": shared, "ecmp_paths": ecmp_n}
+                if area is not None:
+                    data["area"] = area
+                findings.append(
+                    Finding(
+                        category="route",
+                        kind=SRLG_SHARED_RISK,
+                        severity=WARNING,
+                        router=src,
+                        subject=dst,
+                        message=(
+                            f"{src} -> {dst} has {ecmp_n} ECMP paths sharing SRLG [{srlg_txt}]: "
+                            "a single shared-risk failure drops all equal-cost paths"
+                        ),
+                        hint=(
+                            "diverse routing check: separate ECMP links onto different SRLGs/fiber ducts "
+                            "or verify backup convergence"
+                        ),
+                        data=data,
+                    )
                 )
-            )
     return findings
 
 

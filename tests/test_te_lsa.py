@@ -578,3 +578,167 @@ def test_te_parallel_and_primary_attachment_is_order_independent() -> None:
         assert edge["parallel_links"][0]["te"]["te_metric"] == 55
         assert edge["parallel_links"][0]["te"]["local_ip"] == "10.12.2.1"
         assert edge["parallel_links"][0]["te"]["srlgs"] == [42]
+
+
+def _add_bidir_edge(
+    graph,
+    u: str,
+    v: str,
+    *,
+    metric: int = 10,
+    area: str = "0.0.0.0",
+    srlgs: list[int] | None = None,
+    parallel_links: list[dict] | None = None,
+) -> None:
+    graph.add_node(u, type="router", areas=[area])
+    graph.add_node(v, type="router", areas=[area])
+    te = {"srlgs": list(srlgs)} if srlgs else None
+    attrs: dict = {"metric": metric, "area": area, "link_type": "point-to-point"}
+    if te:
+        attrs["te"] = te
+    if parallel_links is not None:
+        attrs["parallel_links"] = [dict(p) for p in parallel_links]
+    graph.add_edge(u, v, **attrs)
+    rev: dict = {"metric": metric, "area": area, "link_type": "point-to-point"}
+    if te:
+        rev["te"] = dict(te)
+    if parallel_links is not None:
+        rev["parallel_links"] = [dict(p) for p in parallel_links]
+    graph.add_edge(v, u, **rev)
+
+
+def test_srlg_findings_short_circuits_without_spf_when_no_srlgs(monkeypatch) -> None:
+    import networkx as nx
+
+    from src.correlation import srlg_findings
+
+    graph = nx.DiGraph()
+    _add_bidir_edge(graph, "10.0.0.1", "10.0.0.2", metric=10)
+    _add_bidir_edge(graph, "10.0.0.1", "10.0.0.3", metric=10)
+    _add_bidir_edge(graph, "10.0.0.2", "10.0.0.4", metric=10)
+    _add_bidir_edge(graph, "10.0.0.3", "10.0.0.4", metric=10)
+
+    def _boom(*_args, **_kwargs):
+        raise AssertionError("spf should not be called when no edge carries SRLGs")
+
+    monkeypatch.setattr("src.correlation.spf", _boom)
+    assert srlg_findings(graph) == []
+
+
+def test_srlg_findings_ignores_inactive_higher_metric_parallel_link_srlg() -> None:
+    import networkx as nx
+
+    from src.correlation import srlg_findings
+
+    graph = nx.DiGraph()
+    backup = [{"metric": 50, "area": "0.0.0.0", "te": {"srlgs": [100]}}]
+    _add_bidir_edge(graph, "10.0.0.1", "10.0.0.2", metric=10, parallel_links=backup)
+    _add_bidir_edge(graph, "10.0.0.1", "10.0.0.3", metric=10, parallel_links=backup)
+    _add_bidir_edge(graph, "10.0.0.2", "10.0.0.4", metric=10)
+    _add_bidir_edge(graph, "10.0.0.3", "10.0.0.4", metric=10)
+
+    assert srlg_findings(graph) == []
+
+
+def test_srlg_findings_ignores_diverse_equal_metric_parallel_links() -> None:
+    import networkx as nx
+
+    from src.correlation import srlg_findings
+
+    graph = nx.DiGraph()
+    _add_bidir_edge(
+        graph,
+        "10.0.0.1",
+        "10.0.0.2",
+        metric=10,
+        srlgs=[100],
+        parallel_links=[{"metric": 10, "area": "0.0.0.0", "te": {"srlgs": [200]}}],
+    )
+    _add_bidir_edge(graph, "10.0.0.1", "10.0.0.3", metric=10, srlgs=[100])
+    _add_bidir_edge(graph, "10.0.0.2", "10.0.0.4", metric=10)
+    _add_bidir_edge(graph, "10.0.0.3", "10.0.0.4", metric=10)
+
+    assert srlg_findings(graph) == []
+
+
+def test_srlg_findings_no_false_positive_above_16_ecmp_paths() -> None:
+    import networkx as nx
+
+    from src.correlation import SRLG_SHARED_RISK, srlg_findings
+
+    def _make_graph(last_has_srlg: bool):
+        g = nx.DiGraph()
+        src, dst = "10.0.0.1", "10.0.255.1"
+        for i in range(1, 18):
+            mid = f"10.0.1.{i}"
+            srlgs = [100] if (i <= 16 or last_has_srlg) else None
+            _add_bidir_edge(g, src, mid, metric=10, srlgs=srlgs)
+            _add_bidir_edge(g, mid, dst, metric=10)
+        return g
+
+    # 17th branch has no SRLG 100 -> must NOT report shared risk despite 16-path cap
+    no_risk = [
+        f
+        for f in srlg_findings(_make_graph(False))
+        if f.kind == SRLG_SHARED_RISK
+        and f.router == "10.0.0.1"
+        and f.subject == "10.0.255.1"
+    ]
+    assert no_risk == []
+
+    # All 17 branches carry SRLG 100 -> reports exact ecmp_paths=17
+    risk = [
+        f
+        for f in srlg_findings(_make_graph(True))
+        if f.kind == SRLG_SHARED_RISK
+        and f.router == "10.0.0.1"
+        and f.subject == "10.0.255.1"
+    ]
+    assert len(risk) == 1
+    assert risk[0].data["shared_srlgs"] == [100]
+    assert risk[0].data["ecmp_paths"] == 17
+
+
+def test_srlg_findings_scopes_spf_per_area() -> None:
+    import networkx as nx
+
+    from src.correlation import srlg_findings
+
+    graph = nx.DiGraph()
+    _add_bidir_edge(
+        graph, "10.0.0.1", "10.0.0.2", metric=10, area="0.0.0.0", srlgs=[100]
+    )
+    _add_bidir_edge(graph, "10.0.0.2", "10.0.0.4", metric=10, area="0.0.0.0")
+    _add_bidir_edge(
+        graph, "10.0.0.1", "10.0.0.3", metric=10, area="0.0.0.1", srlgs=[100]
+    )
+    _add_bidir_edge(graph, "10.0.0.3", "10.0.0.4", metric=10, area="0.0.0.1")
+    graph.nodes["10.0.0.1"]["areas"] = ["0.0.0.0", "0.0.0.1"]
+    graph.nodes["10.0.0.4"]["areas"] = ["0.0.0.0", "0.0.0.1"]
+
+    assert srlg_findings(graph) == []
+
+
+def test_srlg_findings_detects_shared_srlg_on_equal_metric_parallel_links() -> None:
+    import networkx as nx
+
+    from src.correlation import SRLG_SHARED_RISK, WARNING, srlg_findings
+
+    graph = nx.DiGraph()
+    _add_bidir_edge(
+        graph,
+        "10.0.0.1",
+        "10.0.0.2",
+        metric=10,
+        srlgs=[100],
+        parallel_links=[{"metric": 10, "area": "0.0.0.0", "te": {"srlgs": [100]}}],
+    )
+    findings = [f for f in srlg_findings(graph) if f.kind == SRLG_SHARED_RISK]
+    assert any(
+        f.router == "10.0.0.1"
+        and f.subject == "10.0.0.2"
+        and f.severity == WARNING
+        and f.data["shared_srlgs"] == [100]
+        and f.data["ecmp_paths"] == 2
+        for f in findings
+    )
