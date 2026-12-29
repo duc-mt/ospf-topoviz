@@ -377,12 +377,12 @@ var PAL = {
   }
 };
 var C = PAL.dark;   // the palette in use; applyTheme() swaps it
-var STATE_COLOR = { 'Full': C.full, '2-Way': C.twoway, 'Loading': C.stuck, 'Exchange': C.stuck, 'ExStart': C.stuck };
-function stateColor(s) { return s ? (STATE_COLOR[s] || C.down) : null; }
-function stateClass(s) { return !s ? '' : s === 'Full' ? 'ok' : s === '2-Way' ? 'y' : STATE_COLOR[s] ? 'o' : 'r'; }
+var STATE_COLOR_KEY = { 'Full': 'full', '2-Way': 'twoway', 'Loading': 'stuck', 'Exchange': 'stuck', 'ExStart': 'stuck' };
+function stateColor(s) { return s ? (C[STATE_COLOR_KEY[s]] || C.down) : null; }
+function stateClass(s) { return !s ? '' : s === 'Full' ? 'ok' : s === '2-Way' ? 'y' : STATE_COLOR_KEY[s] ? 'o' : 'r'; }
 function stateWord(s) {
   if (!s) return 'no neighbour data';
-  var c = s === 'Full' ? 'Green' : s === '2-Way' ? 'Yellow' : STATE_COLOR[s] ? 'Orange' : 'Red';
+  var c = s === 'Full' ? 'Green' : s === '2-Way' ? 'Yellow' : STATE_COLOR_KEY[s] ? 'Orange' : 'Red';
   return s.toUpperCase() + ' (' + c + ')';
 }
 
@@ -448,6 +448,44 @@ function simToggleSrlg(state, srlgId) {
   return st;
 }
 function simLinkSrlgs(l) { return (l && (l.srlgs || (l.te && l.te.srlgs))) ? (l.srlgs || l.te.srlgs).slice() : []; }
+function simEdgeMembers(l, dir, attach, fallbackCost) {
+  if (l && l.spfMembers && Array.isArray(l.spfMembers[dir]) && l.spfMembers[dir].length > 1) {
+    return l.spfMembers[dir].map(function (m) {
+      return { cost: typeof m.cost === 'number' ? m.cost : fallbackCost, srlgs: Array.isArray(m.srlgs) ? m.srlgs.slice() : [] };
+    });
+  }
+  if (l && Array.isArray(l.members) && l.members.length > 1) {
+    return l.members.map(function (m) {
+      var sr = m.srlgs || (m.te && m.te.srlgs) || [];
+      return { cost: attach ? 0 : (typeof m.metric === 'number' ? m.metric : fallbackCost), srlgs: sr.slice() };
+    });
+  }
+  return null;
+}
+function simSurvivingMembers(e, mods) {
+  if (!mods.disabledSrlgs || !mods.disabledSrlgs.size) return e.members;
+  return e.members.filter(function (m) {
+    return !m.srlgs.some(function (s) { return mods.disabledSrlgs.has(s); });
+  });
+}
+function simLinkSrlgDisabled(l, disabledSrlgs) {
+  if (!disabledSrlgs || !disabledSrlgs.size) return false;
+  if (l && l.spfMembers) {
+    var dirs = [l.spfMembers.ab, l.spfMembers.ba].filter(function (a) { return Array.isArray(a) && a.length; });
+    if (dirs.length) {
+      return dirs.every(function (arr) {
+        return arr.every(function (m) { return (m.srlgs || []).some(function (s) { return disabledSrlgs.has(s); }); });
+      });
+    }
+  }
+  if (l && Array.isArray(l.members) && l.members.length > 1) {
+    return l.members.every(function (m) {
+      var sr = m.srlgs || (m.te && m.te.srlgs) || [];
+      return sr.some(function (s) { return disabledSrlgs.has(s); });
+    });
+  }
+  return simLinkSrlgs(l).some(function (id) { return disabledSrlgs.has(id); });
+}
 
 // What the SPF pays to cross a link in each direction (null = it cannot). The exporter computes this with the rules of the
 // Python SPF; for a scene without it, derive the same numbers from the link ends.
@@ -473,7 +511,8 @@ function makeGraphModel(scene) {
     [['ab', l.a, l.b], ['ba', l.b, l.a]].forEach(function (d) {
       var c = costs[d[0]];
       if (typeof c !== 'number' || !nodes[d[1]] || !nodes[d[2]]) return;
-      var e = { id: edges.length, link: l.id, par: l.parallel || 1, dir: d[0], from: d[1], to: d[2], cost: c, srlgs: simLinkSrlgs(l), attach: nodes[d[1]].kind !== 'router' && nodes[d[2]].kind === 'router' };
+      var attach = nodes[d[1]].kind !== 'router' && nodes[d[2]].kind === 'router';
+      var e = { id: edges.length, link: l.id, par: l.parallel || 1, dir: d[0], from: d[1], to: d[2], cost: c, srlgs: simLinkSrlgs(l), members: simEdgeMembers(l, d[0], attach, c), attach: attach };
       edges.push(e); out[d[1]].push(e.id); byLink[l.id].push(e.id);
     });
   });
@@ -483,8 +522,19 @@ function makeGraphModel(scene) {
 // The cost of an edge under the simulated changes, or null when the edge is out of service.
 function simEdgeCost(e, mods) {
   if (mods.disabledLinks.has(e.link) || mods.disabledNodes.has(e.from) || mods.disabledNodes.has(e.to)) return null;
-  if (mods.disabledSrlgs && mods.disabledSrlgs.size && e.srlgs && e.srlgs.some(function (s) { return mods.disabledSrlgs.has(s); })) return null;
-  var c = e.cost, ov = mods.costOverrides.get(e.link);
+  var c = e.cost;
+  if (mods.disabledSrlgs && mods.disabledSrlgs.size) {
+    if (e.members && e.members.length) {
+      var alive = simSurvivingMembers(e, mods);
+      if (!alive.length) return null;
+      if (alive.length < e.members.length) {
+        var best = Infinity;
+        for (var i = 0; i < alive.length; i++) if (typeof alive[i].cost === 'number' && alive[i].cost < best) best = alive[i].cost;
+        if (isFinite(best)) c = best;
+      }
+    } else if (e.srlgs && e.srlgs.some(function (s) { return mods.disabledSrlgs.has(s); })) return null;
+  }
+  var ov = mods.costOverrides.get(e.link);
   if (ov && !e.attach) { var v = e.dir === 'ab' ? ov.forwardCost : ov.reverseCost; if (typeof v === 'number') c = v; }
   // max-metric router LSA (RFC 3137): the router advertises 65535 on its own links, so nobody routes *through* it
   if (mods.drainedNodes.has(e.from) && !e.attach) c = Math.max(c, SIM_MAX_METRIC);
@@ -562,10 +612,10 @@ function simPaths(res, target, limit) {
   return found;
 }
 
-// dijkstra(source, target, disabledLinks, disabledNodes, costOverrides[, model, drainedNodes]) -> cost, ECMP count, paths
-function dijkstra(source, target, disabledLinks, disabledNodes, costOverrides, model, drainedNodes) {
+// dijkstra(source, target, disabledLinks, disabledNodes, costOverrides[, model, drainedNodes, disabledSrlgs]) -> cost, ECMP count, paths
+function dijkstra(source, target, disabledLinks, disabledNodes, costOverrides, model, drainedNodes, disabledSrlgs) {
   model = model || simDefaultModel;
-  var res = computeShortestPaths(source, model, { disabledLinks: disabledLinks, disabledNodes: disabledNodes, costOverrides: costOverrides, drainedNodes: drainedNodes });
+  var res = computeShortestPaths(source, model, { disabledLinks: disabledLinks, disabledNodes: disabledNodes, costOverrides: costOverrides, drainedNodes: drainedNodes, disabledSrlgs: disabledSrlgs });
   var ok = isFinite(res.dist[target]);
   return { source: source, target: target, reachable: ok, cost: ok ? res.dist[target] : Infinity, ecmp: ok ? simCountPaths(res, target) : 0, paths: simPaths(res, target), spf: res };
 }
@@ -621,9 +671,9 @@ function simDrainImpact(model, nodeId, viewFrom, state) {
   if (!src) return out;
   var drained = new Set(mods.drainedNodes); drained.add(nodeId);
   var down = new Set(mods.disabledNodes); down.add(nodeId);
-  var normal = computeShortestPaths(src, model, { disabledLinks: mods.disabledLinks, disabledNodes: mods.disabledNodes, costOverrides: mods.costOverrides, drainedNodes: mods.drainedNodes });
-  var drain = computeShortestPaths(src, model, { disabledLinks: mods.disabledLinks, disabledNodes: mods.disabledNodes, costOverrides: mods.costOverrides, drainedNodes: drained });
-  var cut = computeShortestPaths(src, model, { disabledLinks: mods.disabledLinks, disabledNodes: down, costOverrides: mods.costOverrides, drainedNodes: mods.drainedNodes });
+  var normal = computeShortestPaths(src, model, { disabledLinks: mods.disabledLinks, disabledNodes: mods.disabledNodes, costOverrides: mods.costOverrides, drainedNodes: mods.drainedNodes, disabledSrlgs: mods.disabledSrlgs });
+  var drain = computeShortestPaths(src, model, { disabledLinks: mods.disabledLinks, disabledNodes: mods.disabledNodes, costOverrides: mods.costOverrides, drainedNodes: drained, disabledSrlgs: mods.disabledSrlgs });
+  var cut = computeShortestPaths(src, model, { disabledLinks: mods.disabledLinks, disabledNodes: down, costOverrides: mods.costOverrides, drainedNodes: mods.drainedNodes, disabledSrlgs: mods.disabledSrlgs });
   model.routers.forEach(function (id) {
     if (id === nodeId || id === src || !isFinite(normal.dist[id])) return;
     var n = model.nodes[id];
@@ -792,7 +842,7 @@ function pill(kind, text, title) { return '<span class="pill ' + kind + '"' + (t
 function statePill(s) {
   if (!s) return '<span class="k">no neighbour data</span>';
   if (s === 'Full') return pill('up', 'UP', 'Full');
-  return STATE_COLOR[s] ? pill('warn', 'DEGRADED', s) : pill('down', 'DOWN', s);
+  return STATE_COLOR_KEY[s] ? pill('warn', 'DEGRADED', s) : pill('down', 'DOWN', s);
 }
 function guessVendor(dt) { return cliGuess(dt); }
 function vendorName(v) { var r = CLI_VENDORS.filter(function (x) { return x[0] === v; })[0]; return r ? r[1] : ''; }
@@ -1047,7 +1097,7 @@ function placeLabels() {
     return w(b) - w(a) || (a.id < b.id ? -1 : 1);
   });
   ordered.forEach(function (l) {
-    if (sim.active && (sim.disabledLinks.has(l.id) || sim.costOverrides.has(l.id))) return;   // the simulation overlay labels these
+    if (sim.active && (simLinkDisabled(l) || sim.costOverrides.has(l.id))) return;   // the simulation overlay labels these
     var e = l.geo, len = Math.hypot(e.pb.x - e.pa.x, e.pb.y - e.pa.y), ends = l.ends || [];
     var show = hot[l.id] || (state.show.costs && !l.oneWay && k >= .5);
     if (!show) return;
@@ -1217,7 +1267,7 @@ function drawMinimap() {
   model.links.forEach(function (l) {
     if (!l.geo) return;
     var ds = dstat(l);
-    mmx.strokeStyle = sim.active && sim.disabledLinks.has(l.id) ? C.simBad : ds === 'added' ? C.added : ds === 'removed' ? C.removed : ds === 'changed' ? C.changed : C.link;
+    mmx.strokeStyle = sim.active && simLinkDisabled(l) ? C.simBad : ds === 'added' ? C.added : ds === 'removed' ? C.removed : ds === 'changed' ? C.changed : C.link;
     mmx.globalAlpha = l.virtual ? .5 : .75;
     mmx.beginPath(); mmx.moveTo(X(l.geo.pa.x), Y(l.geo.pa.y)); mmx.lineTo(X(l.geo.pb.x), Y(l.geo.pb.y)); mmx.stroke();
   });
@@ -1419,7 +1469,7 @@ function findingsOf(id) { return SCENE.findings.filter(function (x) { return x.f
 function nodeHealth(n) {
   var ls = (adj[n.id] || []).map(function (i) { return links[i]; });
   if (n.status === 'removed' || (sim.active && sim.disabledNodes.has(n.id))) return pill('down', 'DOWN');
-  if (n.kind === 'router' && ls.length && ls.every(function (l) { return l.state && l.state !== 'Full' && !STATE_COLOR[l.state]; })) return pill('down', 'DOWN');
+  if (n.kind === 'router' && ls.length && ls.every(function (l) { return l.state && l.state !== 'Full' && !STATE_COLOR_KEY[l.state]; })) return pill('down', 'DOWN');
   var bad = findingsOf(n.id).length || n.stale || ls.some(function (l) { return l.oneWay || (l.state && l.state !== 'Full'); });
   return bad ? pill('warn', 'DEGRADED') : pill('up', 'UP');
 }
@@ -1974,7 +2024,19 @@ function simPathText(p) {
 function simPlural(n, word) { return n + ' ' + word + (n === 1 ? '' : 's'); }
 function simTunable(l) { return (GM.byLink[l.id] || []).map(function (i) { return GM.edges[i]; }).filter(function (e) { return !e.attach; }); }
 function simOverride(l, e) { var ov = sim.costOverrides.get(l.id); return ov ? (e.dir === 'ab' ? ov.forwardCost : ov.reverseCost) : undefined; }
-function simEdgeNow(e) { var v = simOverride(links[e.link], e); var c = typeof v === 'number' ? v : e.cost; return sim.drainedNodes.has(e.from) && !e.attach ? Math.max(c, SIM_MAX_METRIC) : c; }
+function simEdgeNow(e) {
+  var c = e.cost;
+  if (e.members && e.members.length && sim.disabledSrlgs && sim.disabledSrlgs.size) {
+    var alive = simSurvivingMembers(e, sim);
+    if (alive.length && alive.length < e.members.length) {
+      c = alive.reduce(function (best, m) { return typeof m.cost === 'number' && m.cost < best ? m.cost : best; }, Infinity);
+      if (!isFinite(c)) c = e.cost;
+    }
+  }
+  var v = simOverride(links[e.link], e);
+  if (typeof v === 'number') c = v;
+  return sim.drainedNodes.has(e.from) && !e.attach ? Math.max(c, SIM_MAX_METRIC) : c;
+}
 
 // ---- changes (every one is undoable; none touches SCENE)
 function simSetSource(id) { sim.sourceNode = id || null; if (id && id === sim.targetNode) sim.targetNode = null; simRefresh(); }
@@ -2129,8 +2191,7 @@ function simPill(parent, x, y, deg, text, edge, cls) {
 }
 function simLinkDisabled(l) {
   if (sim.disabledLinks.has(l.id)) return true;
-  if (!sim.disabledSrlgs || !sim.disabledSrlgs.size) return false;
-  return simLinkSrlgs(l).some(function (id) { return sim.disabledSrlgs.has(id); });
+  return simLinkSrlgDisabled(l, sim.disabledSrlgs);
 }
 function drawSimFx() {
   gSimFx.textContent = gSimTop.textContent = '';
@@ -2221,7 +2282,7 @@ function drawSimFx() {
     };
     sim.disabledNodes.forEach(function (id) { var p = pos[id], n = mnode[id]; if (p && n) pulse(p.x, p.y, Math.max(n.w, n.h) * .7 + 10, C.simBad); });
     sim.drainedNodes.forEach(function (id) { var p = pos[id], n = mnode[id]; if (p && n) pulse(p.x, p.y, Math.max(n.w, n.h) * .7 + 10, C.simWarn); });
-    sim.disabledLinks.forEach(function (id) { var l = links[id]; if (l && l.geo) pulse((l.geo.pa.x + l.geo.pb.x) / 2, (l.geo.pa.y + l.geo.pb.y) / 2, 26, C.simBad); });
+    model.links.forEach(function (l) { if (!l.virtual && l.geo && simLinkDisabled(l)) pulse((l.geo.pa.x + l.geo.pb.x) / 2, (l.geo.pa.y + l.geo.pb.y) / 2, 26, C.simBad); });
     bl.newLinks.forEach(function (lid) {
       var l = links[lid];
       if (!l || !l.geo || !visible[lid]) return;
@@ -2262,9 +2323,10 @@ function openSimPopover(kind, id, ev) {
 }
 function linkPopover(l) {
   var h = document.createElement('h5'); h.textContent = simLinkName(l); popEl.appendChild(h);
-  var down = sim.disabledLinks.has(l.id), tun = simTunable(l);
-  popText(popEl, 'sub', down ? 'DOWN in the simulation' : (tun.length ? tun.map(function (e) { var v = simEdgeNow(e); return simTitle(e.from) + ' \u2192 ' + simTitle(e.to) + ': ' + (v !== e.cost ? e.cost + ' \u2192 ' + v : v); }).join('  \u00b7  ') : 'not used by the SPF (one-way or removed)'));
-  popBtn(popEl, down ? 'Toggle Link Up (enable)' : 'Toggle Link Down (shut)', function () { simToggleLink(l.id); });
+  var manualDown = sim.disabledLinks.has(l.id), srlgDown = !manualDown && simLinkDisabled(l), tun = simTunable(l);
+  var hitSrlgs = srlgDown ? simLinkSrlgs(l).filter(function (id) { return sim.disabledSrlgs.has(id); }) : [];
+  popText(popEl, 'sub', manualDown ? 'DOWN in the simulation' : srlgDown ? ('DOWN in the simulation (SRLG' + (hitSrlgs.length ? ' ' + hitSrlgs.join(', ') : '') + ')') : (tun.length ? tun.map(function (e) { var v = simEdgeNow(e); return simTitle(e.from) + ' \u2192 ' + simTitle(e.to) + ': ' + (v !== e.cost ? e.cost + ' \u2192 ' + v : v); }).join('  \u00b7  ') : 'not used by the SPF (one-way or removed)'));
+  popBtn(popEl, manualDown ? 'Toggle Link Up (enable)' : 'Toggle Link Down (shut)', function () { simToggleLink(l.id); });
   if (!tun.length) return;
   var dirSel = document.createElement('select');
   if (tun.length > 1) { var o = document.createElement('option'); o.value = 'both'; o.textContent = 'both directions'; dirSel.appendChild(o); }
@@ -2539,7 +2601,7 @@ mmSetup();
 render(); fit();
 ready = true;
 histInit();
-window.__explorer = { sim: sim, simApi: { setActive: simSetActive, reset: simReset, toggleLink: simToggleLink, toggleNode: simToggleNode, toggleDrain: simToggleDrain, setCost: simSetCost, setSource: simSetSource, setTarget: simSetTarget, refresh: simRefresh, result: function () { return simRes; }, drainImpact: simDrainImpact }, graphModel: GM, palette: function () { return C; }, state: state, nodes: nodes, links: links, pos: pos, render: render, fit: fit, loadScene: loadScene, histGo: histGo, monitoring: { toggle: monToggle, load: monLoad, jump: monJumpToEvent }, setTime: setTime, goTo: goTo, afterView: afterView, drawMinimap: drawMinimap, cleanSvg: cleanSvgText, spec: specText, buildSpec: buildSpec, cliRunbook: cliRunbook, focusOn: focusOn, select: select, runSearch: runSearch, model: function () { return model; } };
+window.__explorer = { sim: sim, simApi: { setActive: simSetActive, reset: simReset, toggleLink: simToggleLink, toggleNode: simToggleNode, toggleDrain: simToggleDrain, toggleSrlg: function (id) { simToggleSrlg(sim, id); simRefresh(); }, setCost: simSetCost, setSource: simSetSource, setTarget: simSetTarget, refresh: simRefresh, result: function () { return simRes; }, drainImpact: simDrainImpact }, graphModel: GM, palette: function () { return C; }, state: state, nodes: nodes, links: links, pos: pos, render: render, fit: fit, loadScene: loadScene, histGo: histGo, monitoring: { toggle: monToggle, load: monLoad, jump: monJumpToEvent }, setTime: setTime, goTo: goTo, afterView: afterView, drawMinimap: drawMinimap, cleanSvg: cleanSvgText, spec: specText, buildSpec: buildSpec, cliRunbook: cliRunbook, focusOn: focusOn, select: select, runSearch: runSearch, model: function () { return model; } };
 })();
 </script>
 </body>

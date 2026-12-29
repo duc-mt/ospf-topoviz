@@ -99,24 +99,131 @@ def _parallel_members(*sides: Any) -> list[dict[str, Any]]:
     for side in sides:
         if side is None or side.attrs.get("link_type") == "attachment":
             continue
+        prim_te = side.attrs.get("te")
+        prim_srlgs = sorted((prim_te or {}).get("srlgs") or ())
         members = [
             {
                 "metric": side.attrs.get("metric"),
                 "ip": side.attrs.get("interface_address"),
-                **({"te": side.attrs["te"]} if side.attrs.get("te") else {}),
+                **({"te": prim_te} if prim_te else {}),
+                **({"srlgs": prim_srlgs} if prim_srlgs else {}),
             }
         ]
-        members += [
-            {
-                "metric": p.get("metric"),
-                "ip": p.get("interface_address"),
-                **({"te": p["te"]} if p.get("te") else {}),
-            }
-            for p in side.attrs.get("parallel_links") or ()
-        ]
+        for p in side.attrs.get("parallel_links") or ():
+            p_te = p.get("te")
+            p_srlgs = sorted((p_te or {}).get("srlgs") or ())
+            members.append(
+                {
+                    "metric": p.get("metric"),
+                    "ip": p.get("interface_address"),
+                    **({"te": p_te} if p_te else {}),
+                    **({"srlgs": p_srlgs} if p_srlgs else {}),
+                }
+            )
         if len(members) > 1:
             return members
     return []
+
+
+def _raw_spf_members(side: Any) -> list[dict[str, Any]]:
+    if (
+        side is None
+        or side.status == "removed"
+        or side.attrs.get("link_type") == "attachment"
+    ):
+        return []
+    raw: list[dict[str, Any]] = []
+    for entry in (side.attrs, *(side.attrs.get("parallel_links") or ())):
+        te = entry.get("te") or {}
+        metric = entry.get("metric")
+        ip = entry.get("interface_address")
+        remote_ip = te.get("remote_ip")
+        srlgs = {
+            s
+            for s in (te.get("srlgs") or ())
+            if isinstance(s, int) and not isinstance(s, bool)
+        }
+        raw.append(
+            {
+                "cost": metric
+                if isinstance(metric, int) and not isinstance(metric, bool)
+                else None,
+                "ip": str(ip) if ip else None,
+                "remote_ip": str(remote_ip) if remote_ip else None,
+                "srlgs": srlgs,
+            }
+        )
+    return raw
+
+
+def _spf_members(
+    ab: Any, ba: Any, one_way: bool
+) -> dict[str, list[dict[str, Any]]] | None:
+    """Directional parallel member costs and merged SRLGs for exact browser SRLG simulation."""
+    if one_way:
+        return None
+    ab_raw = _raw_spf_members(ab)
+    ba_raw = _raw_spf_members(ba)
+    if len(ab_raw) <= 1 and len(ba_raw) <= 1:
+        return None
+
+    if ab_raw and ba_raw:
+        used_ba: set[int] = set()
+        unmatched_ab: list[int] = []
+        for i, m in enumerate(ab_raw):
+            hit = None
+            for j, n in enumerate(ba_raw):
+                if j in used_ba:
+                    continue
+                if (m["remote_ip"] and n["ip"] == m["remote_ip"]) or (
+                    n["remote_ip"] and m["ip"] == n["remote_ip"]
+                ):
+                    hit = j
+                    break
+            if hit is not None:
+                used_ba.add(hit)
+                merged = m["srlgs"] | ba_raw[hit]["srlgs"]
+                m["srlgs"] = merged
+                ba_raw[hit]["srlgs"] = merged
+            else:
+                unmatched_ab.append(i)
+        unmatched_ba = [j for j in range(len(ba_raw)) if j not in used_ba]
+        if len(ab_raw) == len(ba_raw) and len(unmatched_ab) == len(unmatched_ba):
+            for i, j in zip(unmatched_ab, unmatched_ba, strict=True):
+                merged = ab_raw[i]["srlgs"] | ba_raw[j]["srlgs"]
+                ab_raw[i]["srlgs"] = merged
+                ba_raw[j]["srlgs"] = merged
+        return {
+            "ab": [
+                {"cost": m["cost"], "srlgs": sorted(m["srlgs"])}
+                for m in ab_raw
+                if m["cost"] is not None
+            ],
+            "ba": [
+                {"cost": n["cost"], "srlgs": sorted(n["srlgs"])}
+                for n in ba_raw
+                if n["cost"] is not None
+            ],
+        }
+
+    router_raw = ab_raw or ba_raw
+    router_key, attach_key = ("ab", "ba") if ab_raw else ("ba", "ab")
+    attach_side = ba if ab_raw else ab
+    out: dict[str, list[dict[str, Any]]] = {
+        router_key: [
+            {"cost": m["cost"], "srlgs": sorted(m["srlgs"])}
+            for m in router_raw
+            if m["cost"] is not None
+        ],
+        attach_key: [],
+    }
+    if (
+        attach_side is not None
+        and attach_side.status != "removed"
+        and attach_side.attrs.get("link_type") == "attachment"
+    ):
+        out[attach_key] = [{"cost": 0, "srlgs": sorted(m["srlgs"])} for m in router_raw]
+    return out
 
 
 def _node_size(kind: str, title: str, sub: list[str]) -> tuple[float, float]:
@@ -302,6 +409,7 @@ def build_scene(
             if e
         ]
         members = _parallel_members(link.ab, link.ba)
+        spf_members = _spf_members(link.ab, link.ba, one_way)
         link_te = next((s.attrs.get("te") for s in sides if s.attrs.get("te")), None)
         srlg_set: set[int] = set()
         for s in sides:
@@ -331,6 +439,7 @@ def build_scene(
                 ),
                 **({"te": link_te} if link_te else {}),
                 **({"srlgs": sorted(srlg_set)} if srlg_set else {}),
+                **({"spfMembers": spf_members} if spf_members else {}),
             }
         )
         layout_links.append(
