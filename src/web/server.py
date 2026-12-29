@@ -52,7 +52,7 @@ import networkx as nx
 from src import TrackerError, __version__
 from src.config import DEFAULT_POLL_COOLDOWN, DEFAULT_SERVER_HOST, DEFAULT_SERVER_PORT
 from src.correlation import trace_prefix
-from src.explorer import build_scene
+from src.explorer import build_scene, render_html
 from src.graph_engine import (
     RUN_ID,
     GraphEngine,
@@ -540,6 +540,46 @@ class WebApp:
 
     # ----------------------------------------------------------- endpoints
     def _page(self, _query: dict[str, list[str]]) -> Response:
+        latest = self.history.list_runs(1)
+        if latest:
+            use_dynamic = False
+            try:
+                html_stat = self.output_html.stat()
+            except FileNotFoundError:
+                use_dynamic = True
+            except OSError as exc:
+                raise ApiError(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    f"cannot read the explorer page: {exc}",
+                ) from exc
+            else:
+                try:
+                    db_mtime_ns = self.history.path.stat().st_mtime_ns
+                except OSError:
+                    db_mtime_ns = 0
+                if db_mtime_ns > html_stat.st_mtime_ns:
+                    use_dynamic = True
+                else:
+                    try:
+                        latest_dt = datetime.fromisoformat(
+                            str(latest[0]["timestamp"]).replace("Z", "+00:00")
+                        )
+                        if latest_dt.tzinfo is None:
+                            latest_dt = latest_dt.replace(tzinfo=UTC)
+                        if latest_dt.timestamp() > html_stat.st_mtime:
+                            use_dynamic = True
+                    except (KeyError, TypeError, ValueError):
+                        pass
+            if use_dynamic:
+                body = render_html(self.scene_for_run(latest[0]["run_id"])).encode(
+                    "utf-8"
+                )
+                return Response(
+                    HTTPStatus.OK,
+                    body,
+                    HTML_TYPE,
+                    {"Cache-Control": "no-cache"},
+                )
         try:
             body = self.output_html.read_bytes()
         except FileNotFoundError:

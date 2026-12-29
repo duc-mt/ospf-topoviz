@@ -14,16 +14,23 @@ function reply(status, body, delay) {
 }
 
 function open(url, server) {
-  const calls = [];
+  const calls = [], sources = [];
   const vc = new VirtualConsole();
   vc.on('jsdomError', e => errors.push(String(e.stack || e)));
   const dom = new JSDOM(html, {
     runScripts: 'dangerously', pretendToBeVisual: true, url, virtualConsole: vc,
     beforeParse(w) {
       w.fetch = target => { calls.push(String(target)); return server(String(target)); };
+      w.EventSource = class FakeEventSource {
+        constructor(src) { this.url = src; this.listeners = {}; sources.push(this); }
+        addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); }
+        close() {}
+        emit(type, data) { (this.listeners[type] || []).forEach(fn => fn({ data })); }
+      };
     },
   });
   dom.calls = calls;
+  dom.sources = sources;
   return dom;
 }
 
@@ -106,6 +113,69 @@ const input = (w, el, value) => { el.value = String(value); el.dispatchEvent(new
   dom = open('http://localhost:8080/', target => target.startsWith('api/history?')
     ? reply(200, { status: 'ok', data: { runs: fixture.runs.slice(0, 1), total: 1 } }) : reply(404, {})); w = dom.window; await wait(100);
   out.single = { disabled: w.document.getElementById('h-slider').disabled, ...count(w) };
+
+  // 12. H5: SSE topology_updated while on live view refreshes LIVE_SCENE and canvas
+  if (fixture.newest) {
+    let liveRuns = fixture.runs.slice();
+    const liveScenes = Object.assign({}, fixture.scenes);
+    const dynamicServer = target => {
+      if (target.startsWith('api/history?')) return reply(200, { status: 'ok', data: { runs: liveRuns, total: liveRuns.length } });
+      const m = target.match(/^api\/history\/([^/]+)\/scene$/);
+      if (m && liveScenes[m[1]]) return reply(200, { status: 'ok', data: liveScenes[m[1]] });
+      return reply(404, { status: 'error', error: 'no such run' });
+    };
+    dom = open('http://localhost:8080/', dynamicServer); w = dom.window; await wait(100);
+    liveRuns = [fixture.newest.run, ...liveRuns];
+    liveScenes[fixture.newest.run.run_id] = fixture.newest.scene;
+    const before12 = sceneRequests(dom).length;
+    dom.sources.forEach(s => s.emit('topology_updated', '{}'));
+    await wait(150);
+    const afterSse12 = {
+      requests: sceneRequests(dom).slice(before12),
+      value: w.document.getElementById('h-slider').value,
+      max: w.document.getElementById('h-slider').max,
+      ...count(w),
+    };
+    // Scrub to oldest then click Latest: must return updated LIVE_SCENE with 0 extra requests
+    input(w, w.document.getElementById('h-slider'), 0); await wait(350);
+    const beforeLatest12 = sceneRequests(dom).length;
+    w.document.getElementById('h-live').click(); await wait(350);
+    out.sseLive = {
+      ...afterSse12,
+      latestNewRequests: sceneRequests(dom).length - beforeLatest12,
+      latestSvgNodes: count(w).svgNodes,
+    };
+
+    // 13. H5: SSE topology_updated while inspecting a historical run must NOT hijack the slider/canvas
+    let pastRuns = fixture.runs.slice();
+    const pastScenes = Object.assign({}, fixture.scenes);
+    const dynamicServer2 = target => {
+      if (target.startsWith('api/history?')) return reply(200, { status: 'ok', data: { runs: pastRuns, total: pastRuns.length } });
+      const m = target.match(/^api\/history\/([^/]+)\/scene$/);
+      if (m && pastScenes[m[1]]) return reply(200, { status: 'ok', data: pastScenes[m[1]] });
+      return reply(404, { status: 'error', error: 'no such run' });
+    };
+    dom = open('http://localhost:8080/', dynamicServer2); w = dom.window; await wait(100);
+    input(w, w.document.getElementById('h-slider'), 0); await wait(350);
+    pastRuns = [fixture.newest.run, ...pastRuns];
+    pastScenes[fixture.newest.run.run_id] = fixture.newest.scene;
+    dom.sources.forEach(s => s.emit('topology_updated', '{}'));
+    await wait(150);
+    const duringPast = {
+      value: w.document.getElementById('h-slider').value,
+      max: w.document.getElementById('h-slider').max,
+      pastClass: w.document.getElementById('h-label').className,
+      ...count(w),
+    };
+    const beforeLatest13 = sceneRequests(dom).length;
+    w.document.getElementById('h-live').click(); await wait(350);
+    out.ssePast = {
+      ...duringPast,
+      afterLatestRequests: sceneRequests(dom).slice(beforeLatest13),
+      afterLatestNodes: count(w).svgNodes,
+      afterLatestLabel: count(w).label,
+    };
+  }
 
   out.errors = errors;
   console.log(JSON.stringify(out));

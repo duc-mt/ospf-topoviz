@@ -2421,7 +2421,11 @@ function loadScene(next) {
   render(); fit();
 }
 
-var hist = { runs: [], index: 0, token: 0, timer: null };   // runs: oldest first; the last one is the live scene
+var hist = { runs: [], index: 0, token: 0, timer: null, liveRunId: null, wired: false };   // runs: oldest first; the last one is the live scene
+function histFetchScene(runId) {
+  return fetch('api/history/' + encodeURIComponent(runId) + '/scene', { headers: { Accept: 'application/json' } })
+    .then(function (res) { return res.json().then(function (j) { if (!res.ok || j.status !== 'ok') throw new Error(j.error || res.status); return j.data; }); });
+}
 function histWhen(ts) { return String(ts || '').replace('T', ' ').replace(/(\+00:00|Z)$/, ''); }
 function histChanges(r) {
   var bits = [];
@@ -2444,14 +2448,19 @@ function histSync() {
 }
 function histGo(i) {
   i = Math.max(0, Math.min(hist.runs.length - 1, i));
+  var targetId = hist.runs[i].run_id, isLatest = i === hist.runs.length - 1;
   hist.index = i; histSync();
   var mine = ++hist.token;
   clearTimeout(hist.timer);
   hist.timer = setTimeout(function () {   // scrubbing fires many events: only the one the hand stops on is loaded
-    if (i === hist.runs.length - 1) { loadScene(LIVE_SCENE); return; }
-    fetch('api/history/' + encodeURIComponent(hist.runs[i].run_id) + '/scene', { headers: { Accept: 'application/json' } })
-      .then(function (res) { return res.json().then(function (j) { if (!res.ok || j.status !== 'ok') throw new Error(j.error || res.status); return j.data; }); })
-      .then(function (scene) { if (mine === hist.token) loadScene(scene); })
+    if (isLatest && targetId === hist.liveRunId) { loadScene(LIVE_SCENE); return; }
+    histFetchScene(targetId)
+      .then(function (scene) {
+        if (isLatest && hist.runs.length && hist.runs[hist.runs.length - 1].run_id === targetId) {
+          LIVE_SCENE = scene; hist.liveRunId = targetId;
+        }
+        if (mine === hist.token) loadScene(scene);
+      })
       .catch(function (err) { if (mine === hist.token) toast('Could not load that run: ' + err.message); });
   }, 160);
 }
@@ -2558,28 +2567,60 @@ function monConnectSse() {
   try {
     mon.sse = new EventSource('api/events/stream');
     mon.sse.addEventListener('topology_updated', function () {
-      histInit();
+      histInit(true);
       if (mon.open) monLoad();
     });
   } catch (e) { /* SSE unavailable */ }
 }
 
-function histInit() {
+function histInit(fromSse) {
   // Only a page served over http can have a history behind it; opened from disk it has none and stays as it was.
   if (!window.fetch || !/^https?:$/.test(location.protocol)) return;
+  var hadRuns = hist.runs.length > 0;
+  var prevOnLive = !hadRuns || hist.index === hist.runs.length - 1;
+  var prevRunId = hadRuns && hist.runs[hist.index] ? hist.runs[hist.index].run_id : null;
   fetch('api/history?limit=200', { headers: { Accept: 'application/json' } })
     .then(function (res) { return res.ok ? res.json() : null; })
     .then(function (j) {
       if (!j || j.status !== 'ok' || !j.data || !j.data.runs || !j.data.runs.length) return;
-      hist.runs = j.data.runs.slice().reverse(); hist.index = hist.runs.length - 1;
-      $('h-slider').oninput = function () { histGo(parseInt(this.value, 10)); };
-      $('h-prev').onclick = function () { histGo(hist.index - 1); };
-      $('h-next').onclick = function () { histGo(hist.index + 1); };
-      $('h-live').onclick = function () { histGo(hist.runs.length - 1); };
+      var nextRuns = j.data.runs.slice().reverse();
+      var latestId = nextRuns[nextRuns.length - 1].run_id;
+      var curHad = hist.runs.length > 0;
+      var onLive = curHad ? (hist.index === hist.runs.length - 1) : prevOnLive;
+      var activeRunId = curHad && hist.runs[hist.index] ? hist.runs[hist.index].run_id : prevRunId;
+      hist.runs = nextRuns;
+      if (!hist.wired) {
+        $('h-slider').oninput = function () { histGo(parseInt(this.value, 10)); };
+        $('h-prev').onclick = function () { histGo(hist.index - 1); };
+        $('h-next').onclick = function () { histGo(hist.index + 1); };
+        $('h-live').onclick = function () { histGo(hist.runs.length - 1); };
+        hist.wired = true;
+      }
       $('hist-bar').classList.remove('hidden');
       if ($('btn-events')) $('btn-events').classList.remove('hidden');
       monConnectSse();
+      if (!fromSse && hist.liveRunId === null) {
+        hist.index = hist.runs.length - 1; hist.liveRunId = latestId; histSync(); return;
+      }
+      if (!onLive && activeRunId) {
+        var kept = monFindRunIndex(hist.runs, activeRunId);
+        hist.index = kept >= 0 ? kept : 0;
+        histSync();
+        return;
+      }
+      hist.index = hist.runs.length - 1;
       histSync();
+      if (latestId !== hist.liveRunId) {
+        var mine = ++hist.token;
+        histFetchScene(latestId)
+          .then(function (scene) {
+            if (hist.runs.length && hist.runs[hist.runs.length - 1].run_id === latestId) {
+              LIVE_SCENE = scene; hist.liveRunId = latestId;
+            }
+            if (mine === hist.token) loadScene(LIVE_SCENE);
+          })
+          .catch(function () { /* keep current scene on transient error */ });
+      }
     })
     .catch(function () { /* no server behind the page: no history bar */ });
 }
