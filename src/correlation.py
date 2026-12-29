@@ -38,7 +38,7 @@ import ipaddress
 import logging
 import re
 from collections.abc import Iterable, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 
@@ -462,11 +462,13 @@ def neighbor_findings(graph: nx.DiGraph, detail: SourceDetail) -> list[Finding]:
         table.setdefault(nbr.router_id, []).append(nbr)
 
     out: list[Finding] = []
-    seen: set[str] = set()
+    expected_by_nbr: dict[str, list[tuple[bool, str]]] = {}
     for neighbor, must_be_full, kind in _expected_adjacencies(graph, router):
-        if neighbor in seen:
-            continue
-        seen.add(neighbor)
+        expected_by_nbr.setdefault(neighbor, []).append((must_be_full, kind))
+    seen: set[str] = set(expected_by_nbr)
+    for neighbor, specs in expected_by_nbr.items():
+        kind = specs[0][1]
+        all_must_full = all(mf for mf, _ in specs)
         rows = table.get(neighbor)
         if not rows:
             out.append(
@@ -482,25 +484,26 @@ def neighbor_findings(graph: nx.DiGraph, detail: SourceDetail) -> list[Finding]:
                 )
             )
             continue
-        best = min(rows, key=lambda r: state_severity(r.state))
-        acceptable = best.state == "Full" or (
-            not must_be_full and best.state == "2-Way"
-        )
-        if not acceptable:
-            hint = _STATE_HINTS.get(best.state, "")
-            out.append(
-                Finding(
-                    "neighbor",
-                    ADJ_NOT_FULL,
-                    _STATE_SEVERITY.get(best.state, WARNING),
-                    router,
-                    neighbor,
-                    f"LSDB has {router} -> {neighbor} but the neighbour is {best.state}"
-                    + (f" on {best.interface}" if best.interface else ""),
-                    hint,
-                    {"state": best.state, "interface": best.interface, "link": kind},
-                )
+        for row in rows:
+            row_must_full = all_must_full or (row.role in ("DR", "BDR"))
+            acceptable = row.state == "Full" or (
+                not row_must_full and row.state == "2-Way"
             )
+            if not acceptable:
+                hint = _STATE_HINTS.get(row.state, "")
+                out.append(
+                    Finding(
+                        "neighbor",
+                        ADJ_NOT_FULL,
+                        _STATE_SEVERITY.get(row.state, WARNING),
+                        router,
+                        neighbor,
+                        f"LSDB has {router} -> {neighbor} but the neighbour is {row.state}"
+                        + (f" on {row.interface}" if row.interface else ""),
+                        hint,
+                        {"state": row.state, "interface": row.interface, "link": kind},
+                    )
+                )
 
     for neighbor, rows in table.items():
         if (
@@ -611,6 +614,42 @@ def _first_hop_routers(graph: nx.DiGraph, hops: Iterable[str]) -> set[str]:
     return {h for h in hops if graph.nodes[h].get("type") == "router"}
 
 
+def _merge_rib_routes(routes: Sequence[OSPFRoute]) -> dict[str, OSPFRoute]:
+    """Combine equal-best duplicate-CIDR ECMP route records without mutating inputs."""
+    rib: dict[str, OSPFRoute] = {}
+    for route in routes:
+        current = rib.get(route.cidr)
+        if current is None or (route.active and not current.active):
+            rib[route.cidr] = replace(route, next_hops=list(route.next_hops))
+            continue
+        if route.active != current.active:
+            continue
+        if (
+            route.metric is not None
+            and current.metric is not None
+            and route.metric < current.metric
+        ):
+            rib[route.cidr] = replace(route, next_hops=list(route.next_hops))
+        elif (
+            route.metric is None
+            or current.metric is None
+            or route.metric == current.metric
+        ):
+            seen_hops = {(h.ip, h.interface) for h in current.next_hops}
+            merged_hops = list(current.next_hops)
+            for hop in route.next_hops:
+                key = (hop.ip, hop.interface)
+                if key not in seen_hops:
+                    seen_hops.add(key)
+                    merged_hops.append(hop)
+            rib[route.cidr] = replace(
+                current,
+                metric=current.metric if current.metric is not None else route.metric,
+                next_hops=merged_hops,
+            )
+    return rib
+
+
 def route_findings(
     graph: nx.DiGraph,
     detail: SourceDetail,
@@ -659,11 +698,7 @@ def route_findings(
             expected[prefix] = (best, hops, usable)
     check["expected"] = len(expected)
 
-    rib: dict[str, OSPFRoute] = {}
-    for route in detail.routes:
-        current = rib.get(route.cidr)
-        if current is None or (route.active and not current.active):
-            rib[route.cidr] = route
+    rib = _merge_rib_routes(detail.routes)
 
     findings: list[Finding] = []
     if not rib:
@@ -743,9 +778,15 @@ def route_findings(
                     {"rib_cost": route.metric, "spf_cost": cost},
                 )
             )
-        via = {resolver.resolve(h.ip, router) for h in route.next_hops if h.ip}
-        if via and None not in via:  # every next hop identified
-            stray = via - hops
+        resolved_hops = [
+            (h.ip, resolver.resolve(h.ip, router)) for h in route.next_hops if h.ip
+        ]
+        via_all = {r for _, r in resolved_hops}
+        resolved_via = {r for r in via_all if r is not None}
+        has_unresolved = None in via_all
+        hop_count = len(resolved_via) + sum(1 for _, r in resolved_hops if r is None)
+        if via_all and not has_unresolved:  # every next hop identified
+            stray = resolved_via - hops
             if stray and hops:
                 problem = True
                 findings.append(
@@ -758,10 +799,10 @@ def route_findings(
                         f"{prefix}: next hop via {', '.join(sorted(stray, key=node_sort_key))} is not on a shortest path "
                         f"(SPF: via {', '.join(sorted(hops, key=node_sort_key))})",
                         "traffic takes a longer path than the LSDB allows",
-                        {"rib": sorted(via), "spf": sorted(hops)},
+                        {"rib": sorted(resolved_via), "spf": sorted(hops)},
                     )
                 )
-            elif hops - via:
+            elif hops - resolved_via:
                 problem = True
                 findings.append(
                     Finding(
@@ -770,21 +811,22 @@ def route_findings(
                         INFO,
                         router,
                         prefix,
-                        f"{prefix}: SPF has {len(hops)} equal-cost paths, the RIB installs {len(via)} "
-                        f"(missing via {', '.join(sorted(hops - via, key=node_sort_key))})",
+                        f"{prefix}: SPF has {len(hops)} equal-cost paths, the RIB installs {len(resolved_via)} "
+                        f"(missing via {', '.join(sorted(hops - resolved_via, key=node_sort_key))})",
                         "maximum-paths limit, a filtered path, or a path still being installed",
-                        {"rib": sorted(via), "spf": sorted(hops)},
+                        {"rib": sorted(resolved_via), "spf": sorted(hops)},
                     )
                 )
+        if resolved_via:
             broken = {}  # next-hop router -> its non-Full state (a router with any Full adjacency is fine)
-            for hop_router in via:
+            for hop_router in resolved_via:
                 seen_states = states.get(hop_router, [])
                 bad = [st for st in seen_states if st not in ("Full", "2-Way")]
                 if bad and "Full" not in seen_states:
                     broken[hop_router] = bad[0]
             if broken:
                 problem = True
-                everything = set(broken) == via
+                everything = (not has_unresolved) and set(broken) == resolved_via
                 names = ", ".join(
                     f"{r} ({st})"
                     for r, st in sorted(
@@ -802,7 +844,7 @@ def route_findings(
                         + (
                             ""
                             if everything
-                            else f" ({len(broken)} of {len(via)} next hops)"
+                            else f" ({len(broken)} of {hop_count} next hops)"
                         ),
                         "traffic to this prefix is blackholed until the adjacency recovers"
                         if everything
@@ -997,10 +1039,11 @@ def _seed_records(
     for src in graph.graph.get("sources") or []:
         if isinstance(src, dict):
             status = src.get("status")
+            skipped = status == "skipped"
             note(
                 src.get("name"),
                 src.get("router_id"),
-                None if status is None else status == "ok",
+                None if status is None or skipped else status == "ok",
                 src.get("tags") or (),
             )
     for seed in seeds or ():
@@ -1538,7 +1581,8 @@ def trace_prefix(
 
     source_areas = set(graph.nodes[source].get("areas") or ())
     rib_best = None
-    for route in (detail.routes or ()) if detail else ():
+    merged_routes = _merge_rib_routes(detail.routes or ()) if detail else {}
+    for route in merged_routes.values():
         if covers(route.cidr) and (
             rib_best is None or route.prefix_length > rib_best.prefix_length
         ):

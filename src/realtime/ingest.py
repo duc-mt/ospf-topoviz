@@ -46,16 +46,49 @@ def _is_loopback(host: str) -> bool:
         return False
 
 
-def _opt_int(val: Any) -> int | None:
+def _require_list(val: Any, field: str) -> list[Any]:
     if val is None:
-        return None
-    return int(val)
+        return []
+    if not isinstance(val, list):
+        raise ValueError(f"{field} must be a list")
+    return val
 
 
-def _opt_float(val: Any) -> float | None:
+def _opt_int(val: Any, field: str = "value") -> int | None:
     if val is None:
         return None
-    return float(val)
+    if isinstance(val, bool):
+        raise ValueError(f"{field} must be an integer")
+    try:
+        return int(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field} must be an integer: {exc}") from exc
+
+
+def _req_int(val: Any, field: str) -> int:
+    parsed = _opt_int(val, field)
+    if parsed is None:
+        raise ValueError(f"{field} must be an integer")
+    return parsed
+
+
+def _opt_float(val: Any, field: str = "value") -> float | None:
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        raise ValueError(f"{field} must be a number")
+    try:
+        return float(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field} must be a number: {exc}") from exc
+
+
+def _parse_area(val: Any, *, default: str | None) -> str | None:
+    if val is None or (isinstance(val, str) and not val.strip()):
+        return default
+    if isinstance(val, bool) or not isinstance(val, (int, str)):
+        raise ValueError("area must be an IPv4 string or integer")
+    return dotted_area(str(val))
 
 
 def lsdb_from_payload(
@@ -76,21 +109,20 @@ def lsdb_from_payload(
 
     router_lsas: list[RouterLsa] = []
     for item in raw_routers:
-        if (
-            not isinstance(item, dict)
-            or not item.get("router_id")
-            or "area" not in item
-        ):
+        if not isinstance(item, dict) or not item.get("router_id"):
+            raise ValueError("each router_lsa requires 'router_id' and 'area'")
+        area = _parse_area(item.get("area"), default=None)
+        if area is None:
             raise ValueError("each router_lsa requires 'router_id' and 'area'")
         links = []
-        for lk in item.get("links") or ():
+        for lk in _require_list(item.get("links"), "router_lsa.links"):
             if not isinstance(lk, dict) or not lk.get("kind") or not lk.get("link_id"):
                 raise ValueError("each link requires 'kind' and 'link_id'")
             links.append(
                 LinkRecord(
                     kind=str(lk["kind"]),
                     link_id=str(lk["link_id"]),
-                    metric=_opt_int(lk.get("metric")),
+                    metric=_opt_int(lk.get("metric"), "link.metric"),
                     link_data=str(lk["link_data"])
                     if lk.get("link_data") is not None
                     else None,
@@ -99,10 +131,10 @@ def lsdb_from_payload(
         router_lsas.append(
             RouterLsa(
                 router_id=str(item["router_id"]),
-                area=dotted_area(str(item["area"])),
+                area=area,
                 links=links,
-                seq=_opt_int(item.get("seq")),
-                age=_opt_int(item.get("age")),
+                seq=_opt_int(item.get("seq"), "router_lsa.seq"),
+                age=_opt_int(item.get("age"), "router_lsa.age"),
                 abr=bool(item.get("abr", False)),
                 asbr=bool(item.get("asbr", False)),
                 max_metric=bool(item.get("max_metric", False)),
@@ -110,53 +142,86 @@ def lsdb_from_payload(
         )
 
     network_lsas: list[NetworkLsa] = []
-    for item in raw_lsdb.get("network_lsas") or ():
+    for item in _require_list(raw_lsdb.get("network_lsas"), "lsdb.network_lsas"):
         if not isinstance(item, dict) or not item.get("address") or not item.get("dr"):
             raise ValueError("each network_lsa requires 'address' and 'dr'")
+        area = _parse_area(item.get("area"), default="0.0.0.0")
+        assert area is not None
+        attached = [
+            str(r) for r in _require_list(item.get("attached"), "network_lsa.attached")
+        ]
         network_lsas.append(
             NetworkLsa(
                 address=str(item["address"]),
                 dr=str(item["dr"]),
-                area=dotted_area(str(item.get("area") or "0.0.0.0")),
+                area=area,
                 mask=str(item["mask"]) if item.get("mask") is not None else None,
-                attached=[str(r) for r in (item.get("attached") or ())],
-                seq=_opt_int(item.get("seq")),
-                age=_opt_int(item.get("age")),
+                attached=attached,
+                seq=_opt_int(item.get("seq"), "network_lsa.seq"),
+                age=_opt_int(item.get("age"), "network_lsa.age"),
             )
         )
 
-    def _ext_list(raw_list: Any) -> list[ExternalLsa]:
+    def _ext_list(raw_list: Any, field: str) -> list[ExternalLsa]:
         out: list[ExternalLsa] = []
-        for item in raw_list or ():
-            if not isinstance(item, dict):
-                raise ValueError("external_lsa item must be an object")
+        for item in _require_list(raw_list, field):
+            if (
+                not isinstance(item, dict)
+                or not item.get("adv_router")
+                or not item.get("prefix")
+            ):
+                raise ValueError(
+                    f"each {field} item requires 'adv_router', 'prefix', and 'metric'"
+                )
+            metric = _req_int(item.get("metric"), f"{field}.metric")
+            tag = (
+                _opt_int(item.get("tag"), f"{field}.tag")
+                if item.get("tag") is not None
+                else 0
+            )
+            assert tag is not None
             out.append(
                 ExternalLsa(
                     adv_router=str(item["adv_router"]),
                     prefix=str(item["prefix"]),
-                    metric=int(item["metric"]),
+                    metric=metric,
                     metric_type=str(item.get("metric_type") or "E2"),
                     forwarding_address=str(item.get("forwarding_address") or "0.0.0.0"),
-                    tag=int(item.get("tag") or 0),
-                    area=dotted_area(str(item["area"])) if item.get("area") else None,
-                    age=_opt_int(item.get("age")),
-                    seq=_opt_int(item.get("seq")),
+                    tag=tag,
+                    area=_parse_area(item.get("area"), default=None),
+                    age=_opt_int(item.get("age"), f"{field}.age"),
+                    seq=_opt_int(item.get("seq"), f"{field}.seq"),
                 )
             )
         return out
 
     te_lsas: list[TeLinkLsa] = []
-    for item in raw_lsdb.get("te_lsas") or ():
+    for item in _require_list(raw_lsdb.get("te_lsas"), "lsdb.te_lsas"):
         if (
             not isinstance(item, dict)
             or not item.get("adv_router")
             or not item.get("link_id")
         ):
             raise ValueError("each te_lsa requires 'adv_router' and 'link_id'")
+        area = _parse_area(item.get("area"), default="0.0.0.0")
+        assert area is not None
+        unres = [
+            float(val)
+            for x in _require_list(
+                item.get("unreserved_bw_bps"), "te_lsa.unreserved_bw_bps"
+            )
+            if (val := _opt_float(x, "te_lsa.unreserved_bw_bps")) is not None
+        ]
+        srlgs = sorted(
+            {
+                _req_int(x, "te_lsa.srlgs")
+                for x in _require_list(item.get("srlgs"), "te_lsa.srlgs")
+            }
+        )
         te_lsas.append(
             TeLinkLsa(
                 adv_router=str(item["adv_router"]),
-                area=dotted_area(str(item.get("area") or "0.0.0.0")),
+                area=area,
                 link_id=str(item["link_id"]),
                 local_ip=str(item["local_ip"])
                 if item.get("local_ip") is not None
@@ -164,63 +229,83 @@ def lsdb_from_payload(
                 remote_ip=str(item["remote_ip"])
                 if item.get("remote_ip") is not None
                 else None,
-                te_metric=_opt_int(item.get("te_metric")),
-                max_bw_bps=_opt_float(item.get("max_bw_bps")),
-                max_reservable_bw_bps=_opt_float(item.get("max_reservable_bw_bps")),
-                unreserved_bw_bps=[
-                    float(x) for x in (item.get("unreserved_bw_bps") or ())
-                ],
-                admin_groups=_opt_int(item.get("admin_groups")),
-                srlgs=sorted({int(x) for x in (item.get("srlgs") or ())}),
-                age=_opt_int(item.get("age")),
-                seq=_opt_int(item.get("seq")),
+                te_metric=_opt_int(item.get("te_metric"), "te_lsa.te_metric"),
+                max_bw_bps=_opt_float(item.get("max_bw_bps"), "te_lsa.max_bw_bps"),
+                max_reservable_bw_bps=_opt_float(
+                    item.get("max_reservable_bw_bps"), "te_lsa.max_reservable_bw_bps"
+                ),
+                unreserved_bw_bps=unres,
+                admin_groups=_opt_int(item.get("admin_groups"), "te_lsa.admin_groups"),
+                srlgs=srlgs,
+                age=_opt_int(item.get("age"), "te_lsa.age"),
+                seq=_opt_int(item.get("seq"), "te_lsa.seq"),
             )
         )
 
+    ip_version = _req_int(raw_lsdb.get("ip_version", 4), "lsdb.ip_version")
     lsdb = Lsdb(
         router_lsas=router_lsas,
         network_lsas=network_lsas,
-        process_ids=[str(p) for p in (raw_lsdb.get("process_ids") or ())],
+        process_ids=[
+            str(p) for p in _require_list(raw_lsdb.get("process_ids"), "process_ids")
+        ],
         router_id=str(raw_lsdb["router_id"]) if raw_lsdb.get("router_id") else None,
-        external_lsas=_ext_list(raw_lsdb.get("external_lsas")),
-        nssa_lsas=_ext_list(raw_lsdb.get("nssa_lsas")),
+        external_lsas=_ext_list(raw_lsdb.get("external_lsas"), "external_lsas"),
+        nssa_lsas=_ext_list(raw_lsdb.get("nssa_lsas"), "nssa_lsas"),
         te_lsas=te_lsas,
-        ip_version=int(raw_lsdb.get("ip_version", 4)),
+        ip_version=ip_version,
     )
 
     details: list[SourceDetail] = []
-    for det in payload.get("details") or ():
+    for det in _require_list(payload.get("details"), "details"):
         if not isinstance(det, dict):
             continue
-        nbrs = [
-            NeighborRecord(
-                router_id=str(n["router_id"]),
-                state=str(n.get("state") or "Full"),
-                role=n.get("role"),
-                interface=n.get("interface"),
-                address=n.get("address"),
-                area=n.get("area"),
-                priority=_opt_int(n.get("priority")),
-                dead_time=_opt_int(n.get("dead_time")),
+        nbrs: list[NeighborRecord] = []
+        for n in _require_list(det.get("neighbors"), "detail.neighbors"):
+            if not isinstance(n, dict) or not n.get("router_id"):
+                raise ValueError("each neighbor requires 'router_id'")
+            nbrs.append(
+                NeighborRecord(
+                    router_id=str(n["router_id"]),
+                    state=str(n.get("state") or "Full"),
+                    role=n.get("role"),
+                    interface=n.get("interface"),
+                    address=n.get("address"),
+                    area=_parse_area(n.get("area"), default=None),
+                    priority=_opt_int(n.get("priority"), "neighbor.priority"),
+                    dead_time=_opt_int(n.get("dead_time"), "neighbor.dead_time"),
+                )
             )
-            for n in (det.get("neighbors") or ())
-        ]
         routes = None
         if det.get("routes") is not None:
-            routes = [
-                OSPFRoute(
-                    prefix=str(r["prefix"]),
-                    mask=str(r["mask"]),
-                    route_type=str(r["route_type"]),
-                    metric=_opt_int(r.get("metric")),
-                    next_hops=[
+            routes = []
+            for r in _require_list(det.get("routes"), "detail.routes"):
+                if (
+                    not isinstance(r, dict)
+                    or not r.get("prefix")
+                    or not r.get("mask")
+                    or not r.get("route_type")
+                ):
+                    raise ValueError(
+                        "each route requires 'prefix', 'mask', and 'route_type'"
+                    )
+                next_hops = []
+                for h in _require_list(r.get("next_hops"), "route.next_hops"):
+                    if not isinstance(h, dict):
+                        raise ValueError("each next_hop must be an object")
+                    next_hops.append(
                         NextHop(ip=h.get("ip"), interface=h.get("interface"))
-                        for h in (r.get("next_hops") or ())
-                    ],
-                    active=bool(r.get("active", True)),
+                    )
+                routes.append(
+                    OSPFRoute(
+                        prefix=str(r["prefix"]),
+                        mask=str(r["mask"]),
+                        route_type=str(r["route_type"]),
+                        metric=_opt_int(r.get("metric"), "route.metric"),
+                        next_hops=next_hops,
+                        active=bool(r.get("active", True)),
+                    )
                 )
-                for r in det["routes"]
-            ]
         details.append(
             SourceDetail(
                 name=str(det.get("name") or payload.get("source") or "ingest"),

@@ -23,12 +23,22 @@ centres.
 
 from __future__ import annotations
 
+import ipaddress
 import math
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 
 BACKBONE = "0.0.0.0"
+
+
+def _canon_area(area: str) -> str:
+    text = str(area).strip()
+    if text.isdigit() and int(text) < 2**32:
+        return str(ipaddress.IPv4Address(int(text)))
+    return text
+
+
 ROUTER_SIZE = (140.0, 50.0)
 NETWORK_SIZE = (196.0, 78.0)
 
@@ -589,9 +599,12 @@ def compute_layout(
         {a for spec in nodes.values() for a in spec.areas}
         | {a for a in home.values() if a}
     )
+    backbone_match = next(
+        (a for a in area_ids if _canon_area(a) == _canon_area(backbone)), None
+    )
     root = (
-        backbone
-        if backbone in area_ids
+        backbone_match
+        if backbone_match is not None
         else (
             max(area_ids, key=lambda a: sum(1 for h in home.values() if h == a))
             if area_ids

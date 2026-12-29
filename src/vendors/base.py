@@ -51,6 +51,14 @@ def dotted_area(area: str) -> str:
     return text
 
 
+def valid_lsa_id(value: object) -> str:
+    """Return a stripped LSA/router/link ID, or ``""`` when missing or ``"None"``."""
+    if value is None:
+        return ""
+    text = str(value).strip()
+    return "" if not text or text.lower() == "none" else text
+
+
 class ParserError(TrackerError):
     """Raised when LSDB text cannot be parsed into a usable topology."""
 

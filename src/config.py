@@ -17,7 +17,6 @@ from __future__ import annotations
 import logging
 import os
 import re
-import shutil
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -59,26 +58,37 @@ class ConfigError(TrackerError):
     """Raised when settings.yaml is missing, malformed or incomplete."""
 
 
-def load_settings(path: str | os.PathLike, required: bool = True) -> dict[str, Any]:
+def load_settings(
+    path: str | os.PathLike, required: bool = True, *, auto_create: bool = False
+) -> dict[str, Any]:
     """Read the YAML settings file into a dict.
 
-    If path does not exist, automatically copies from path.name + '.example' if available.
+    When ``auto_create`` and ``required`` are both True and ``path`` is the default
+    ``settings.yaml`` filename, copies ``settings.yaml.example`` with mode ``0o600``.
 
     Args:
         path: Settings file.
         required: If False, a missing file yields ``{}`` (used by ``--replay``).
+        auto_create: Explicitly allow creating default ``settings.yaml`` from its example template.
 
     Raises:
         ConfigError: If the file is unreadable or not a YAML mapping.
     """
     path = Path(path)
-    if not path.exists():
+    if (
+        not path.exists()
+        and required
+        and auto_create
+        and path.name == DEFAULT_CONFIG_PATH.name
+    ):
         example_path = path.parent / f"{path.name}.example"
-        if not example_path.exists():
-            example_path = path.parent / "settings.yaml.example"
         if example_path.exists():
             try:
-                shutil.copyfile(example_path, path)
+                content = example_path.read_text(encoding="utf-8")
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(content)
+                os.chmod(path, 0o600)
                 logger.info("Created %s from %s", path, example_path.name)
             except OSError as exc:
                 logger.warning(

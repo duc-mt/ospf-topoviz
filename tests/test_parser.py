@@ -506,3 +506,176 @@ def test_parallel_links_preserve_area_and_link_type_across_areas():
     assert parallels["0.0.0.1"]["interface_address"] == "10.1.12.1"
     assert parallels["0.0.0.2"]["metric"] == 30
     assert parallels["0.0.0.2"]["link_type"] == "virtual-link"
+
+
+def test_single_seed_and_multi_seed_canonicalize_integer_area_ids() -> None:
+    from src.vendors.base import ExternalLsa, NetworkLsa
+
+    lsdb = Lsdb(
+        router_lsas=[
+            RouterLsa(
+                router_id="10.0.0.1",
+                area="0",
+                links=[
+                    LinkRecord(
+                        kind=KIND_TRANSIT,
+                        link_id="10.1.0.1",
+                        metric=10,
+                        link_data="10.1.0.1",
+                    ),
+                    LinkRecord(
+                        kind=KIND_STUB,
+                        link_id="10.99.0.0",
+                        metric=5,
+                        link_data="255.255.255.0",
+                    ),
+                ],
+            ),
+            RouterLsa(
+                router_id="10.0.0.2",
+                area="0",
+                links=[
+                    LinkRecord(
+                        kind=KIND_TRANSIT,
+                        link_id="10.1.0.1",
+                        metric=10,
+                        link_data="10.1.0.2",
+                    ),
+                ],
+            ),
+        ],
+        network_lsas=[
+            NetworkLsa(
+                address="10.1.0.1",
+                dr="10.0.0.1",
+                area="0",
+                mask="255.255.255.0",
+                attached=["10.0.0.1", "10.0.0.2"],
+            )
+        ],
+        nssa_lsas=[
+            ExternalLsa(
+                adv_router="10.0.0.1",
+                prefix="192.0.2.0/24",
+                metric=10,
+                metric_type="N2",
+                area="1",
+            )
+        ],
+    )
+    topo = OSPFParser.build_topology(lsdb)
+    assert topo["metadata"]["areas"] == ["0.0.0.0"]
+    assert all(n["areas"] == ["0.0.0.0"] for n in topo["nodes"])
+    assert all(e["area"] == "0.0.0.0" for e in topo["edges"])
+    r1 = next(n for n in topo["nodes"] if n["id"] == "10.0.0.1")
+    assert all(p["area"] == "0.0.0.0" for p in r1["prefixes"])
+    assert r1["externals"][0]["area"] == "0.0.0.1"
+    # Input LSDB must not be mutated
+    assert lsdb.router_lsas[0].area == "0"
+    assert lsdb.nssa_lsas[0].area == "1"
+
+
+def test_vendor_adapters_canonicalize_numeric_area_ids() -> None:
+    from pathlib import Path
+
+    from src.vendors.cisco_style import CiscoStyleTextAdapter
+    from src.vendors.genie_cisco import GenieCiscoAdapter
+    from src.vendors.huawei import HuaweiAdapter
+
+    samples = Path(__file__).resolve().parent.parent / "samples"
+    ios_router = (samples / "cisco_ios" / "router_lsdb.txt").read_text(encoding="utf-8")
+    ios_network = (samples / "cisco_ios" / "network_lsdb.txt").read_text(
+        encoding="utf-8"
+    )
+    ios_lsdb = CiscoStyleTextAdapter("Cisco IOS").parse(ios_router, ios_network, None)
+    assert ios_lsdb.router_lsas
+    assert all(lsa.area == "0.0.0.0" for lsa in ios_lsdb.router_lsas)
+    assert all(lsa.area == "0.0.0.0" for lsa in ios_lsdb.network_lsas)
+
+    hw_router = (
+        (samples / "huawei" / "router_lsdb.txt")
+        .read_text(encoding="utf-8")
+        .replace("Area: 0.0.0.0", "Area: 0")
+    )
+    hw_network = (
+        (samples / "huawei" / "network_lsdb.txt")
+        .read_text(encoding="utf-8")
+        .replace("Area: 0.0.0.0", "Area: 0")
+    )
+    hw_lsdb = HuaweiAdapter().parse(hw_router, hw_network, None)
+    assert hw_lsdb.router_lsas
+    assert all(lsa.area == "0.0.0.0" for lsa in hw_lsdb.router_lsas)
+    assert all(lsa.area == "0.0.0.0" for lsa in hw_lsdb.network_lsas)
+
+    genie_adapter = GenieCiscoAdapter.__new__(GenieCiscoAdapter)
+    genie_data = {
+        "vrf": {
+            "default": {
+                "address_family": {
+                    "ipv4": {
+                        "instance": {
+                            "1": {
+                                "areas": {
+                                    "0": {
+                                        "database": {
+                                            "lsa_types": {
+                                                1: {
+                                                    "lsas": {
+                                                        "10.0.0.1 10.0.0.1": {
+                                                            "lsa_id": "10.0.0.1",
+                                                            "adv_router": "10.0.0.1",
+                                                            "ospfv2": {
+                                                                "header": {},
+                                                                "body": {
+                                                                    "router": {
+                                                                        "links": {}
+                                                                    }
+                                                                },
+                                                            },
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    genie_lsdb = genie_adapter.from_genie(genie_data, {}, None)
+    assert genie_lsdb.router_lsas[0].area == "0.0.0.0"
+
+
+def test_build_topology_skips_malformed_empty_or_none_lsa_ids() -> None:
+    from src.vendors.base import NetworkLsa
+
+    lsdb = Lsdb(
+        router_lsas=[
+            RouterLsa(router_id="", area="0.0.0.0", links=[]),
+            RouterLsa(router_id="None", area="0.0.0.0", links=[]),
+            RouterLsa(
+                router_id="10.0.0.1",
+                area="0.0.0.0",
+                links=[
+                    LinkRecord(kind=KIND_TRANSIT, link_id="", metric=10),
+                    LinkRecord(kind=KIND_P2P, link_id="None", metric=10),
+                ],
+            ),
+        ],
+        network_lsas=[
+            NetworkLsa(
+                address="",
+                dr="10.0.0.1",
+                area="0.0.0.0",
+                mask="255.255.255.0",
+                attached=["", "None", "10.0.0.1"],
+            )
+        ],
+    )
+    topo = OSPFParser.build_topology(lsdb)
+    node_ids = {n["id"] for n in topo["nodes"]}
+    assert node_ids == {"10.0.0.1"}

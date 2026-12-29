@@ -99,3 +99,44 @@ def test_udp_server_triggers_poll_coordinator_on_ospf_syslog() -> None:
         assert reasons == ["syslog"]
     finally:
         srv.stop()
+
+
+def test_syslog_event_during_cooldown_schedules_deferred_poll() -> None:
+    triggers: list[str] = []
+    first = threading.Event()
+    second = threading.Event()
+
+    def on_trigger(reason: str) -> None:
+        triggers.append(reason)
+        if len(triggers) == 1:
+            first.set()
+        elif len(triggers) >= 2:
+            second.set()
+
+    srv = SyslogTriggerServer(
+        SyslogTriggerConfig(
+            enabled=True,
+            bind="127.0.0.1",
+            port=0,
+            debounce_seconds=0.05,
+            cooldown_seconds=0.3,
+        ),
+        trigger_callback=on_trigger,
+    )
+    try:
+        assert srv.handle_message(
+            "%OSPF-5-ADJCHG: Process 1, Nbr 10.0.0.2 from FULL to DOWN"
+        )
+        assert first.wait(timeout=1.5)
+        assert len(triggers) == 1
+
+        # Event arrives during cooldown: must be deferred, not dropped permanently.
+        assert srv.handle_message(
+            "%OSPF-5-ADJCHG: Process 1, Nbr 10.0.0.3 from FULL to DOWN"
+        )
+        time.sleep(0.1)
+        assert len(triggers) == 1
+        assert second.wait(timeout=1.5)
+        assert len(triggers) == 2
+    finally:
+        srv.stop()

@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 
 from src.vendors.base import (
     dotted_area,
+    valid_lsa_id,
     UNKNOWN_AREA,
     KIND_STUB,
     ExternalLsa,
@@ -194,11 +195,19 @@ class CiscoStyleTextAdapter(LsdbAdapter):
             if self._wanted(lsa, process_id) and lsa.lsa_type.lower().startswith(
                 "router"
             ):
+                rid = valid_lsa_id(lsa.adv or lsa.lsa_id)
+                if not rid:
+                    logger.debug(
+                        "Skipping truncated router LSA without router/adv ID in area %s",
+                        lsa.area,
+                    )
+                    continue
+                links = [lk for lk in lsa.links if valid_lsa_id(lk.link_id)]
                 lsdb.router_lsas.append(
                     RouterLsa(
-                        router_id=lsa.adv or lsa.lsa_id,
-                        area=lsa.area,
-                        links=lsa.links,
+                        router_id=rid,
+                        area=dotted_area(lsa.area),
+                        links=links,
                         seq=lsa.seq,
                         age=lsa.age,
                         abr=lsa.abr,
@@ -209,13 +218,21 @@ class CiscoStyleTextAdapter(LsdbAdapter):
             if self._wanted(lsa, process_id) and lsa.lsa_type.lower().startswith(
                 "network"
             ):
+                addr = valid_lsa_id(lsa.lsa_id)
+                if not addr:
+                    logger.debug(
+                        "Skipping truncated network LSA without LS ID in area %s",
+                        lsa.area,
+                    )
+                    continue
+                attached = [r for r in (valid_lsa_id(x) for x in lsa.attached) if r]
                 lsdb.network_lsas.append(
                     NetworkLsa(
-                        address=lsa.lsa_id,
-                        dr=lsa.adv,
-                        area=lsa.area,
+                        address=addr,
+                        dr=valid_lsa_id(lsa.adv),
+                        area=dotted_area(lsa.area),
                         mask=dotted_mask(lsa.mask),
-                        attached=lsa.attached,
+                        attached=attached,
                         seq=lsa.seq,
                         age=lsa.age,
                     )

@@ -29,11 +29,13 @@ from src.vendors.base import (
     ParserError,
     RouterLsa,
     TeLinkLsa,
+    dotted_area,
     link_kind,
     normalize_state,
     parse_dead_time,
     role_from_dr,
     parse_seq,
+    valid_lsa_id,
 )
 
 logger = logging.getLogger(__name__)
@@ -232,16 +234,29 @@ class GenieCiscoAdapter(LsdbAdapter):
         """Flatten already-parsed Genie dictionaries (also used directly by the tests)."""
         lsdb = Lsdb(process_ids=self._instances(router_data))
         for area, lsa in self._iter_lsas(router_data, LSA_TYPE_ROUTER, process_id):
-            lsdb.router_lsas.append(self._router_lsa(area, lsa))
+            router_lsa = self._router_lsa(area, lsa)
+            if router_lsa is not None:
+                lsdb.router_lsas.append(router_lsa)
         for area, lsa in self._iter_lsas(network_data, LSA_TYPE_NETWORK, process_id):
+            addr = valid_lsa_id(lsa.get("lsa_id"))
+            if not addr:
+                logger.debug(
+                    "Skipping Genie network LSA without valid lsa_id in area %s", area
+                )
+                continue
             body = ((lsa.get("ospfv2") or {}).get("body") or {}).get("network") or {}
+            attached = [
+                r
+                for r in (valid_lsa_id(x) for x in (body.get("attached_routers") or {}))
+                if r
+            ]
             lsdb.network_lsas.append(
                 NetworkLsa(
-                    address=str(lsa.get("lsa_id")),
-                    dr=str(lsa.get("adv_router")),
+                    address=addr,
+                    dr=valid_lsa_id(lsa.get("adv_router")),
                     area=area,
                     mask=body.get("network_mask"),
-                    attached=[str(r) for r in (body.get("attached_routers") or {})],
+                    attached=attached,
                     seq=self._seq(lsa),
                     age=self._age(lsa),
                 )
@@ -271,7 +286,7 @@ class GenieCiscoAdapter(LsdbAdapter):
                         types = (area_data.get("database") or {}).get("lsa_types") or {}
                         block = types.get(lsa_type) or types.get(str(lsa_type)) or {}
                         for lsa in (block.get("lsas") or {}).values():
-                            yield str(area), lsa
+                            yield dotted_area(str(area)), lsa
 
     def _instances(self, parsed: dict) -> list[str]:
         found: set[str] = set()
@@ -307,10 +322,17 @@ class GenieCiscoAdapter(LsdbAdapter):
     def _seq(lsa: dict[str, Any]) -> int | None:
         return parse_seq(((lsa.get("ospfv2") or {}).get("header") or {}).get("seq_num"))
 
-    def _router_lsa(self, area: str, lsa: dict[str, Any]) -> RouterLsa:
+    def _router_lsa(self, area: str, lsa: dict[str, Any]) -> RouterLsa | None:
         header = self._header(lsa)
+        rid = valid_lsa_id(lsa.get("adv_router") or lsa.get("lsa_id"))
+        if not rid:
+            logger.debug(
+                "Skipping Genie router LSA without valid adv_router/lsa_id in area %s",
+                area,
+            )
+            return None
         router = RouterLsa(
-            router_id=str(lsa.get("adv_router") or lsa.get("lsa_id")),
+            router_id=rid,
             area=area,
             seq=self._seq(lsa),
             age=self._age(lsa),
@@ -329,6 +351,14 @@ class GenieCiscoAdapter(LsdbAdapter):
                     link.get("type"),
                 )
                 continue
+            link_id = valid_lsa_id(link.get("link_id"))
+            if not link_id:
+                logger.debug(
+                    "Router %s: skipping link with invalid link_id %r",
+                    router.router_id,
+                    link.get("link_id"),
+                )
+                continue
             metric = self._metric(link)  # for a stub: the cost of the advertised prefix
             link_data = (
                 str(link.get("link_data")) if link.get("link_data") else None
@@ -336,7 +366,7 @@ class GenieCiscoAdapter(LsdbAdapter):
             router.links.append(
                 LinkRecord(
                     kind=kind,
-                    link_id=str(link.get("link_id")),
+                    link_id=link_id,
                     metric=metric,
                     link_data=link_data,
                 )

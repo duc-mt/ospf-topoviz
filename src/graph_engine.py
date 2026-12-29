@@ -426,6 +426,7 @@ class HistoryStore:
     def __init__(self, path: str | os.PathLike, max_runs: int = 0) -> None:
         self.path = Path(path)
         self.max_runs = max_runs
+        self.last_recorded_events: list[TopologyEvent] = []
 
     # ------------------------------------------------------------- plumbing
     @contextmanager
@@ -524,6 +525,8 @@ class HistoryStore:
             json.dumps(diff.findings, default=str),
             json.dumps(graph_to_payload(graph), separators=(",", ":"), default=str),
         )
+        self.last_recorded_events = []
+        generated_events: list[TopologyEvent] = []
         try:
             with (
                 self._connect(create=True) as conn,
@@ -577,6 +580,7 @@ class HistoryStore:
             raise GraphEngineError(
                 f"Could not record run {run_id} in {self.path}: {exc}"
             ) from exc
+        self.last_recorded_events = list(generated_events)
         return run_id
 
     # --------------------------------------------------------------- reading
@@ -936,14 +940,24 @@ class GraphEngine:
         return path
 
     def rotate_state(self) -> bool:
-        """Move current_state.json to previous_state.json. Returns True if a move happened."""
+        """Atomically copy a valid current_state.json to previous_state.json without removing current."""
         if not self.current_path.exists():
             return False
         try:
-            os.replace(self.current_path, self.previous_path)
+            raw = self.current_path.read_text(encoding="utf-8")
+            graph_from_payload(json.loads(raw))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            logger.warning(
+                "Skipping state rotation because %s is unreadable or invalid (%s)",
+                self.current_path,
+                exc,
+            )
+            return False
+        try:
+            atomic_write_text(self.previous_path, raw)
         except OSError as exc:
             raise GraphEngineError(
-                f"Could not move {self.current_path} to {self.previous_path}: {exc}"
+                f"Could not copy {self.current_path} to {self.previous_path}: {exc}"
             ) from exc
         return True
 
@@ -1430,12 +1444,7 @@ class GraphEngine:
         self._append_changelog(diff, graph)
         self._record_history(graph, diff)
         if self.last_run_id and self.history is not None:
-            raw_events, _ = self.history.query_events(limit=500)
-            self.last_events = [
-                TopologyEvent(**e)
-                for e in raw_events
-                if e["run_id"] == self.last_run_id
-            ]
+            self.last_events = list(self.history.last_recorded_events)
         else:
             self.last_events = diff_to_events(
                 diff,

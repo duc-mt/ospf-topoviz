@@ -84,7 +84,10 @@ class LokiExporter:
             grouped.setdefault(key, []).append([self._ns_timestamp(ev.timestamp), line])
         return {
             "streams": [
-                {"stream": dict(labels), "values": vals}
+                {
+                    "stream": dict(labels),
+                    "values": sorted(vals, key=lambda pair: int(pair[0])),
+                }
                 for labels, vals in grouped.items()
             ]
         }

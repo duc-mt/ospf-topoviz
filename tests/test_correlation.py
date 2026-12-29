@@ -1012,3 +1012,54 @@ def test_area_scoped_spf_uses_parallel_link_in_secondary_area():
     g = graph_of(lsdb)
     assert spf(g, A, area=AREA0).dist[B] == 10
     assert spf(g, A, area=AREA1).dist[B] == 20
+
+
+# ============================================================ Phase 5: M5
+def test_two_way_with_the_bdr_is_a_problem():
+    detail = SourceDetail("B", B, [nbr(A, "Full", "DR"), nbr(C, "2-Way", "BDR")], None)
+    [f] = neighbor_findings(shared_segment(), detail)
+    assert (f.kind, f.subject) == (ADJ_NOT_FULL, C)
+
+
+def test_stuck_parallel_link_is_reported_even_when_sibling_is_full():
+    detail = detail_a(
+        neighbors=[
+            nbr(B, "Full", interface="eth1"),
+            nbr(B, "ExStart", interface="eth2"),
+            nbr(C, "Full", interface="eth3"),
+        ]
+    )
+    [f] = neighbor_findings(graph_of(square()), detail)
+    assert (f.kind, f.subject, f.severity) == (ADJ_NOT_FULL, B, "critical")
+    assert f.data["interface"] == "eth2"
+
+
+def test_nexthop_down_is_still_reported_when_another_ecmp_hop_is_unresolved():
+    rib = healthy_rib()
+    rib[5] = route("10.9.0.0/24", 25, [B_HOP, ("172.20.0.1", "eth7")])
+    nbrs = [
+        nbr(B, "ExStart", interface="eth1", address="10.1.2.2"),
+        nbr(C, interface="eth2", address="10.1.3.3"),
+    ]
+    findings = run(rib, nbrs).findings
+    down = [
+        f for f in findings if f.kind == NEXTHOP_DOWN and f.subject == "10.9.0.0/24"
+    ]
+    assert len(down) == 1
+    assert down[0].severity == "warning"
+    assert B in down[0].data["next_hop_routers"]
+    assert "1 of 2" in down[0].message
+
+
+def test_duplicate_cidr_ecmp_route_records_are_merged():
+    rib = healthy_rib()[:5]
+    rib_b = route("10.9.0.0/24", 25, [B_HOP])
+    rib_c = route("10.9.0.0/24", 25, [C_HOP])
+    rib.extend([rib_b, rib_c])
+
+    assert run(rib).findings == []
+    assert len(rib_b.next_hops) == 1
+    assert len(rib_c.next_hops) == 1
+
+    traced = trace_prefix(graph_of(square()), [detail_a(rib)], "10.9.0.1", A)
+    assert {h["ip"] for h in traced.rib["next_hops"]} == {"10.1.2.2", "10.1.3.3"}
