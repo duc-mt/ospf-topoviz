@@ -41,9 +41,9 @@ from src.vendors.base import (
 logger = logging.getLogger(__name__)
 
 
-_HEADER_RID = re.compile(
-    r"OSPF Router with ID\s*\(([\d.]+)\)(?:\s*\(Process ID\s*(\S+?)[\s)])?"
-)
+_HEADER = re.compile(r"OSPF Router with ID\s*\(([\d.]+)\)(.*)")
+_PROCESS = re.compile(r"\((?:Process|Instance) ID\s+([^)\s]+)\)")
+_VRF = re.compile(r"\(VRF\s+([^)\s]+)\)")
 
 LSA_TYPE_ROUTER = 1
 LSA_TYPE_NETWORK = 2
@@ -149,11 +149,25 @@ class GenieCiscoAdapter(LsdbAdapter):
     @staticmethod
     def _own_router_id(raw: str, process_id: str | None) -> str | None:
         """Router ID from the 'OSPF Router with ID (x) (Process ID n)' banner (Genie does not expose it)."""
-        headers = _HEADER_RID.findall(raw or "")
-        for rid, pid in headers:
-            if process_id is None or pid == process_id:
+        fallback: str | None = None
+        for line in (raw or "").splitlines():
+            m = _HEADER.search(line)
+            if not m:
+                continue
+            rid, rest = m.group(1), m.group(2)
+            v = _VRF.search(rest)
+            vrf = v.group(1) if v else None
+            if vrf is not None and vrf != DEFAULT_VRF:
+                continue
+            p = _PROCESS.search(rest)
+            pid = p.group(1) if p else None
+            if process_id is None:
                 return rid
-        return headers[0][0] if headers else None
+            if pid == process_id:
+                return rid
+            if pid is None and fallback is None:
+                fallback = rid
+        return fallback
 
     def parse_neighbors(
         self, raw: str, process_id: str | None

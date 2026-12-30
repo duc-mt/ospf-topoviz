@@ -64,7 +64,9 @@ _EXT_METRIC = re.compile(r"^\s*Metric\s*:\s*(\d+)", re.IGNORECASE)
 _EXT_FORWARD = re.compile(
     r"^\s*(?:NSSA:\s*)?Forward(?:ing)?\s+Address\s*:\s*(\S+)", re.IGNORECASE
 )
-_EXT_TAG = re.compile(r"^\s*External\s+Route\s+Tag\s*:\s*(\d+)", re.IGNORECASE)
+_EXT_TAG = re.compile(
+    r"^\s*External\s+Route\s+Tag\s*:\s*(0x[0-9a-fA-F]+|\d+)", re.IGNORECASE
+)
 _LS_START = re.compile(r"^\s*LS\s+age\s*:", re.IGNORECASE)
 _LS_AGE = re.compile(r"^\s*LS\s+age\s*:\s*(?:MAXAGE\()?(\d+)", re.IGNORECASE)
 _ABR_LINE = re.compile(r"^\s*Area\s+Border\s+Router\s*$", re.IGNORECASE)
@@ -269,8 +271,8 @@ class CiscoStyleTextAdapter(LsdbAdapter):
         """
         type5: list[ExternalLsa] = []
         type7: list[ExternalLsa] = []
-        for raw in (raw_external, raw_nssa):
-            lsas, _seen = self._scan(raw)
+        for raw, is_nssa in ((raw_external, False), (raw_nssa, True)):
+            lsas, _seen = self._scan(raw, default_nssa=is_nssa)
             for lsa in lsas:
                 if not self._wanted(lsa, process_id):
                     continue
@@ -386,14 +388,14 @@ class CiscoStyleTextAdapter(LsdbAdapter):
 
     # ---------------------------------------------------------- state machine
     @staticmethod
-    def _scan(raw: str) -> tuple[list[_Lsa], _Seen]:
+    def _scan(raw: str, default_nssa: bool = False) -> tuple[list[_Lsa], _Seen]:
         """Walk the text once and return every LSA found, plus the process IDs seen."""
         seen = _Seen()
         lsas: list[_Lsa] = []
         process: str | None = None
         vrf: str | None = None
         area = UNKNOWN_AREA
-        nssa_scope = False  # inside an NSSA / Type 7 section
+        nssa_scope = default_nssa  # inside an NSSA / Type 7 section
         cur: _Lsa | None = None
         link: LinkRecord | None = None
 
@@ -413,7 +415,7 @@ class CiscoStyleTextAdapter(LsdbAdapter):
                     (p.group(1) if p else None),
                     (v.group(1) if v else None),
                     UNKNOWN_AREA,
-                    False,
+                    default_nssa,
                 )
                 seen.headers.append((header.group(1), process, vrf))
                 if process:
@@ -475,13 +477,17 @@ class CiscoStyleTextAdapter(LsdbAdapter):
             elif link is not None and (m := _METRIC.match(line)):
                 link.metric = int(m.group(1))
             elif m := _EXT_METRIC_TYPE.match(line):
-                cur.metric_type = m.group(1)
+                if cur.metric_type is None:
+                    cur.metric_type = m.group(1)
             elif m := _EXT_METRIC.match(line):
-                cur.metric = int(m.group(1))
+                if cur.metric is None:
+                    cur.metric = int(m.group(1))
             elif m := _EXT_FORWARD.match(line):
-                cur.forward = m.group(1)
+                if cur.forward is None:
+                    cur.forward = m.group(1)
             elif m := _EXT_TAG.match(line):
-                cur.tag = int(m.group(1))
+                if cur.tag is None:
+                    cur.tag = int(m.group(1), 0)
             elif m := _MASK.match(line):
                 cur.mask = m.group(1)
             elif m := _ATTACHED.match(line):
@@ -605,7 +611,7 @@ def parse_cisco_style_opaque_te(
                 int(val, 16) if val.lower().startswith("0x") else int(val)
             )
         elif m := _TE_SRLG.match(line):
-            for tok in re.findall(r"\b\d+\b", m.group(1)):
-                cur["srlgs"].add(int(tok))
+            for tok in re.findall(r"\b(?:0[xX][0-9a-fA-F]+|\d+)\b", m.group(1)):
+                cur["srlgs"].add(int(tok, 0))
     flush()
     return results

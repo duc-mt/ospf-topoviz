@@ -742,3 +742,54 @@ def test_srlg_findings_detects_shared_srlg_on_equal_metric_parallel_links() -> N
         and f.data["ecmp_paths"] == 2
         for f in findings
     )
+
+
+def test_parse_hex_srlgs_in_cisco_style_and_junos() -> None:
+    from src.vendors.genie_junos import parse_junos_opaque_te_text
+
+    cisco_raw = """
+                OSPF Router with ID (10.0.0.1)
+
+                Opaque Area-Link States (Area 0.0.0.0)
+
+  LS age: 120
+  LS Type: Opaque Area Link
+  Link State ID: 1.0.0.1
+  Advertising Router: 10.0.0.1
+  Opaque Type: Traffic Engineering (1)
+    Link ID: 10.0.0.2
+    Local Interface IP Address: 10.12.0.1
+    Shared Risk Link Group: 0x64, 200
+"""
+    [cisco_te] = CiscoStyleTextAdapter("VyOS/FRR").parse_opaque_te(cisco_raw, None)
+    assert cisco_te.srlgs == [100, 200]
+
+    junos_raw = """
+    OSPF database, Area 0.0.0.0
+ Type       ID               Adv Rtr           Seq      Age  Opt  Cksum  Len
+OpaqArea   1.0.0.5          10.0.0.5         0x80000004  120 0x22 0x1234 108
+  Link (2), length 96:
+    Link type (1), length 1: PointToPoint (1)
+    Link ID (2), length 4: 10.0.0.6
+    Local interface IP address (3), length 4: 10.56.0.1
+    Shared risk link group (138), length 8: 0x64 200
+"""
+    [junos_te] = parse_junos_opaque_te_text(junos_raw)
+    assert junos_te.srlgs == [100, 200]
+
+
+def test_junos_opaque_te_flushes_before_following_non_opaque_lsa() -> None:
+    from src.vendors.genie_junos import parse_junos_opaque_te_text
+
+    junos_raw = """
+    OSPF database, Area 0.0.0.0
+ Type       ID               Adv Rtr           Seq      Age  Opt  Cksum  Len
+OpaqArea   1.0.0.5          10.0.0.5         0x80000004  120 0x22 0x1234 108
+  Link (2), length 96:
+    Link ID (2), length 4: 10.0.0.6
+    Local interface IP address (3), length 4: 10.56.0.1
+Router  *10.0.0.1        10.0.0.1         0x80000005   120  0x22 0x1234  60
+    Link ID (2), length 4: 10.9.9.9
+"""
+    [junos_te] = parse_junos_opaque_te_text(junos_raw)
+    assert junos_te.link_id == "10.0.0.6"
