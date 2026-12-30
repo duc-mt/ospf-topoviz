@@ -14,6 +14,7 @@ Notes:         Requires Python 3.8+
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import math
 import os
@@ -533,18 +534,23 @@ class TopologyVisualizer:
         status = self._link_status(link)
         attrs: dict[str, str] = {"color": pal.edge, "fontcolor": pal.edge_text}
 
-        text_a, text_b = self._end_text(link.ab), self._end_text(link.ba)
+        if status == "removed":
+            ab, ba = link.ab, link.ba
+        else:
+            ab = link.ab if link.ab and link.ab.status != "removed" else None
+            ba = link.ba if link.ba and link.ba.status != "removed" else None
+        active_sides = [s for s in (ab, ba) if s]
+
+        text_a, text_b = self._end_text(ab), self._end_text(ba)
         on_segment = any(
-            s.attrs.get("link_type") in ("transit", "attachment")
-            for s in (link.ab, link.ba)
-            if s
+            s.attrs.get("link_type") in ("transit", "attachment") for s in active_sides
         )
         if on_segment:
             # Router <-> transit network: only the router's side carries a cost, so a centred label is
             # unambiguous (and keeps labels clear of busy router boxes).
             if text_a or text_b:
                 attrs["label"] = text_a or text_b
-        elif link.ab and link.ba and text_a == text_b and text_a:
+        elif ab and ba and text_a == text_b and text_a:
             attrs["label"] = text_a  # symmetric point-to-point: one centred label
         else:
             # Point-to-point: each router advertises its own cost, shown at its own end of the line.
@@ -553,7 +559,7 @@ class TopologyVisualizer:
             if text_b:
                 attrs["headlabel"] = text_b
 
-        if any(s.attrs.get("link_state") == "one-way" for s in (link.ab, link.ba) if s):
+        if any(s.attrs.get("link_state") == "one-way" for s in active_sides):
             # Only one end advertises it, so OSPF's own calculation ignores this link.
             for key in ("label", "taillabel", "headlabel"):
                 if key in attrs:
@@ -565,8 +571,9 @@ class TopologyVisualizer:
 
         costs = [
             s.attrs["metric"]
-            for s in link.cost_bearing
-            if isinstance(s.attrs.get("metric"), int)
+            for s in active_sides
+            if s.attrs.get("link_type") != "attachment"
+            and isinstance(s.attrs.get("metric"), int)
         ]
         attrs["penwidth"] = f"{scale(min(costs)) if costs else PEN_FLAT:.1f}"
         if status == "added":
@@ -889,7 +896,11 @@ class TopologyVisualizer:
             out_dir.mkdir(parents=True, exist_ok=True)
             # Draw beside the target, then move it into place: a reader never sees a half-written image.
             drawn = dot.render(filename=scratch, directory=str(out_dir), cleanup=True)
-            rendered = out_dir / f"{stem}.{self.image_format}"
+            rendered = (
+                self.output_path
+                if self.output_path.suffix
+                else out_dir / f"{stem}.{self.image_format}"
+            )
             os.replace(drawn, rendered)
         except graphviz.ExecutableNotFound as exc:
             source_path = self._save_source(dot, out_dir, stem)
@@ -902,6 +913,13 @@ class TopologyVisualizer:
             raise VisualizationError(
                 f"Graphviz rendering failed ({exc}); DOT source saved to {source_path}"
             ) from exc
+        finally:
+            for leftover in (
+                out_dir / scratch,
+                out_dir / f"{scratch}.{self.image_format}",
+            ):
+                with contextlib.suppress(OSError):
+                    leftover.unlink()
         logger.info("Rendered topology diagram to %s", rendered)
         return Path(rendered)
 

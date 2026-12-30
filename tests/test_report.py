@@ -231,3 +231,88 @@ def test_render_table_wrapping():
     assert any("SPF has 2 equal-cost" in line for line in lines)
     assert any("RIB installs 1" in line for line in lines)
     assert len({len(l) for l in lines}) == 1  # uniform table width
+
+
+def test_render_table_handles_zero_width_empty_column():
+    out = render_table(["", "NAME"], [["", "R1"]])
+    assert "R1" in out
+
+
+def test_render_quality_table_handles_lsa_age_none():
+    graph = nx.DiGraph()
+    graph.graph["stale_nodes"] = ["R3"]
+    graph.add_node("R3", lsa_age=None)
+    out = render_quality_table(graph)
+    assert out is not None
+    assert "STALE LSA" in out
+
+
+def test_render_table_wraps_ansi_colored_cells_without_corrupting_escapes():
+    import re
+
+    from src.report import ANSI_RED, ANSI_RESET, _cell_len
+
+    cell = f"{ANSI_RED}critical adjacency failure detected on backbone link{ANSI_RESET}"
+    out = render_table(["MSG"], [[cell]], max_col_widths=[14])
+    lines = out.splitlines()
+    hdr_w = _cell_len(lines[1])
+    for line in lines:
+        assert _cell_len(line) == hdr_w
+    data_lines = lines[3:-1]
+    assert len(data_lines) >= 2
+    sgr_re = re.compile(r"\033\[[0-9;]*m")
+    for line in data_lines:
+        content = line[2:-2]
+        assert "\033[" not in sgr_re.sub("", content)
+        if ANSI_RED in content:
+            assert content.rstrip().endswith(ANSI_RESET)
+
+
+def test_render_trace_includes_external_metric_row_for_e1_and_e2():
+    from src.correlation import trace_prefix
+    from src.report import render_trace
+
+    graph = nx.DiGraph()
+    graph.add_node("10.0.0.1", type="router", resolved=True, areas=["0.0.0.0"])
+    graph.add_node(
+        "10.0.0.2",
+        type="router",
+        resolved=True,
+        areas=["0.0.0.0"],
+        externals=[
+            {
+                "prefix": "192.0.2.0/24",
+                "metric": 20,
+                "metric_type": "E1",
+                "forwarding_address": "0.0.0.0",
+                "tag": 0,
+                "area": None,
+            },
+            {
+                "prefix": "198.51.100.0/24",
+                "metric": 20,
+                "metric_type": "E2",
+                "forwarding_address": "0.0.0.0",
+                "tag": 0,
+                "area": None,
+            },
+        ],
+    )
+    graph.add_edge(
+        "10.0.0.1", "10.0.0.2", metric=10, link_type="point-to-point", area="0.0.0.0"
+    )
+    graph.add_edge(
+        "10.0.0.2", "10.0.0.1", metric=10, link_type="point-to-point", area="0.0.0.0"
+    )
+
+    e1_out = render_trace(
+        trace_prefix(graph, [], "192.0.2.1", source="10.0.0.1"), graph
+    )
+    assert "external (E1)" in e1_out
+    assert " 30 " in e1_out
+
+    e2_out = render_trace(
+        trace_prefix(graph, [], "198.51.100.1", source="10.0.0.1"), graph
+    )
+    assert "external (E2)" in e2_out
+    assert " 20 " in e2_out

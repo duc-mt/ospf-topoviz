@@ -253,7 +253,15 @@ def filter_graph_by_area(graph: nx.DiGraph, area: str) -> nx.DiGraph:
             )
     if "adjacency_issues" in meta:
         meta["adjacency_issues"] = [
-            i for i in meta["adjacency_issues"] or () if i.get("router") in members
+            i
+            for i in meta["adjacency_issues"] or ()
+            if i.get("router") in members
+            and (not i.get("area") or area_key(i["area"]) == wanted)
+            and (
+                not i.get("neighbor")
+                or i["neighbor"] not in graph
+                or i["neighbor"] in members
+            )
         ]
     if "flushing_lsas" in meta:
         meta["flushing_lsas"] = [
@@ -417,6 +425,16 @@ class HistoryStore:
         CREATE INDEX IF NOT EXISTS idx_events_type ON events(event_type, object_status);
         CREATE INDEX IF NOT EXISTS idx_events_obj  ON events(object_id);
         CREATE INDEX IF NOT EXISTS idx_events_det  ON events(detected_by);
+        CREATE TABLE IF NOT EXISTS metric_counters (
+            name  TEXT    PRIMARY KEY,
+            value INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS event_counters (
+            event_name    TEXT    NOT NULL,
+            object_status TEXT    NOT NULL,
+            total         INTEGER NOT NULL,
+            PRIMARY KEY (event_name, object_status)
+        );
     """
     _SUMMARY_COLUMNS = (
         "run_id, timestamp, node_count, link_count, added_nodes, removed_nodes, "
@@ -539,6 +557,28 @@ class HistoryStore:
                 generated_events = diff_to_events(
                     diff, graph, run_id, stamp, prev_findings=prev_findings
                 )
+                seeded = conn.execute(
+                    "SELECT 1 FROM metric_counters WHERE name = 'runs_total'"
+                ).fetchone()
+                if not seeded:
+                    prior_runs = conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0]
+                    conn.execute(
+                        "INSERT INTO metric_counters (name, value) VALUES ('runs_total', ?)",
+                        (int(prior_runs),),
+                    )
+                    prior_events = conn.execute(
+                        "SELECT event_name, object_status, COUNT(*) AS n "
+                        "FROM events GROUP BY event_name, object_status"
+                    ).fetchall()
+                    if prior_events:
+                        conn.executemany(
+                            "INSERT OR REPLACE INTO event_counters "
+                            "(event_name, object_status, total) VALUES (?, ?, ?)",
+                            [
+                                (r["event_name"], r["object_status"], int(r["n"]))
+                                for r in prior_events
+                            ],
+                        )
                 conn.execute(
                     "INSERT INTO runs (run_id, timestamp, node_count, link_count, added_nodes, removed_nodes, "
                     "added_links, removed_links, metric_changes, is_suspect, findings, graph_json) "
@@ -568,20 +608,66 @@ class HistoryStore:
                             for ev in generated_events
                         ],
                     )
+                conn.execute(
+                    "UPDATE metric_counters SET value = value + 1 WHERE name = 'runs_total'"
+                )
+                if generated_events:
+                    counts_by_key: dict[tuple[str, str], int] = {}
+                    for ev in generated_events:
+                        key = (ev.event_name, ev.object_status)
+                        counts_by_key[key] = counts_by_key.get(key, 0) + 1
+                    conn.executemany(
+                        "INSERT INTO event_counters (event_name, object_status, total) "
+                        "VALUES (?, ?, ?) "
+                        "ON CONFLICT(event_name, object_status) DO UPDATE SET total = total + excluded.total",
+                        [(k[0], k[1], v) for k, v in counts_by_key.items()],
+                    )
                 if self.max_runs > 0:
-                    conn.execute(
-                        "DELETE FROM runs WHERE seq <= (SELECT MAX(seq) FROM runs) - ?",
+                    stale = conn.execute(
+                        "SELECT seq, run_id FROM runs ORDER BY seq DESC LIMIT -1 OFFSET ?",
                         (self.max_runs,),
-                    )
-                    conn.execute(
-                        "DELETE FROM events WHERE run_id NOT IN (SELECT run_id FROM runs)"
-                    )
+                    ).fetchall()
+                    if stale:
+                        conn.executemany(
+                            "DELETE FROM runs WHERE seq = ?",
+                            [(r["seq"],) for r in stale],
+                        )
+                        conn.executemany(
+                            "DELETE FROM events WHERE run_id = ?",
+                            [(r["run_id"],) for r in stale],
+                        )
         except sqlite3.Error as exc:
             raise GraphEngineError(
                 f"Could not record run {run_id} in {self.path}: {exc}"
             ) from exc
         self.last_recorded_events = list(generated_events)
         return run_id
+
+    def metric_counters(self) -> tuple[int, dict[tuple[str, str], int]]:
+        """Return monotonic ``(runs_total, {(event_name, status): total})`` across retention pruning."""
+        rows = self._select(
+            "SELECT value FROM metric_counters WHERE name = 'runs_total'"
+        )
+        if rows:
+            runs_total = int(rows[0]["value"])
+            event_rows = self._select(
+                "SELECT event_name, object_status, total FROM event_counters"
+            )
+            event_totals = {
+                (str(r["event_name"]), str(r["object_status"])): int(r["total"])
+                for r in event_rows
+            }
+            return runs_total, event_totals
+        runs_total = self.count()
+        event_rows = self._select(
+            "SELECT event_name, object_status, COUNT(*) AS n "
+            "FROM events GROUP BY event_name, object_status"
+        )
+        event_totals = {
+            (str(r["event_name"]), str(r["object_status"])): int(r["n"])
+            for r in event_rows
+        }
+        return runs_total, event_totals
 
     # --------------------------------------------------------------- reading
     def _select(self, sql: str, params: tuple = ()) -> list[sqlite3.Row]:
