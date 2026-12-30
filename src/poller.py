@@ -34,7 +34,7 @@ from netmiko.exceptions import (
 )
 from paramiko.ssh_exception import SSHException
 
-from src import TrackerError
+from src import TrackerError, parse_bool
 from src.config import (
     DEFAULT_CONFIG_PATH,
     ENV_OVERRIDES,
@@ -599,11 +599,11 @@ class PollingOptions:
         try:
             options = cls(
                 concurrency=int(section.get("concurrency", 4)),
-                require_all=bool(section.get("require_all", False)),
-                neighbors=bool(section.get("neighbors", True)),
-                routes=bool(section.get("routes", True)),
-                external=bool(section.get("external", False)),
-                opaque_te=bool(section.get("opaque_te", False)),
+                require_all=parse_bool(section.get("require_all"), False),
+                neighbors=parse_bool(section.get("neighbors"), True),
+                routes=parse_bool(section.get("routes"), True),
+                external=parse_bool(section.get("external"), False),
+                opaque_te=parse_bool(section.get("opaque_te"), False),
             )
         except (TypeError, ValueError) as exc:
             raise ConfigError(

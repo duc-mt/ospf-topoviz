@@ -695,11 +695,16 @@ def run(args: argparse.Namespace, notifier: TelegramNotifier | None = None) -> i
         print(
             f"[*] Sending test alert to Telegram chat ID {notifier.config.chat_id} ..."
         )
+        test_level = (
+            notifier.config.min_severity
+            if notifier.config.min_severity in ("info", "warning", "critical")
+            else "warning"
+        )
         success = notifier.send_alert(
             title="Manual Test Alert",
             message="Telegram alerting pipeline test triggered manually via --test-telegram.",
-            level="warning",
-            metadata={"source": "Manual CLI", "status": "Operational"},
+            level=test_level,
+            metadata={"target": "Manual CLI", "footer": "Status: Operational"},
         )
         if success:
             print("[+] Test alert successfully delivered to Telegram!")

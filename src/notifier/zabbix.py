@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import socket
 import struct
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 from src.events import TopologyEvent
 from src.notifier.base import parse_bool
 
 logger = logging.getLogger("ospf_tracker.notifier.zabbix")
+_FAILED_RE = re.compile(r"failed:\s*(\d+)", re.IGNORECASE)
 
 _ZABBIX_KEY_MAP = {
     "link_up": "ospf_neighbor_up_down",
@@ -64,15 +68,29 @@ class ZabbixExporter:
         """Map normalized event_type to an ospfwatcher-compatible Zabbix item key."""
         return _ZABBIX_KEY_MAP.get(event_type, "ospf_event")
 
+    @staticmethod
+    def _unix_clock(iso_ts: str) -> int:
+        try:
+            dt = datetime.fromisoformat(str(iso_ts).replace("Z", "+00:00"))
+        except ValueError:
+            return int(time.time())
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return int(dt.astimezone(UTC).timestamp())
+
     def export_events(self, events: Sequence[TopologyEvent]) -> bool:
-        """Send events to the Zabbix server; returns True if acknowledged as success."""
+        """Send events to the Zabbix server; returns True if acknowledged with zero item failures."""
         if not self.config.enabled or not self.config.server or not events:
             return False
+        host = self.config.server.strip()
+        if host.startswith("[") and host.endswith("]"):
+            host = host[1:-1]
         data_items = [
             {
                 "host": self.config.host,
                 "key": self.zabbix_key(ev.event_type),
                 "value": json.dumps(ev.to_dict(), ensure_ascii=False, default=str),
+                "clock": self._unix_clock(ev.timestamp),
             }
             for ev in events
         ]
@@ -81,23 +99,35 @@ class ZabbixExporter:
             ensure_ascii=False,
             separators=(",", ":"),
         ).encode("utf-8")
-        packet = b"ZBXD\x01" + struct.pack("<Q", len(payload)) + payload
+        packet = b"ZBXD\x01" + struct.pack("<II", len(payload), 0) + payload
         try:
             with socket.create_connection(
-                (self.config.server, self.config.port), timeout=self.config.timeout
+                (host, self.config.port), timeout=self.config.timeout
             ) as sock:
                 sock.sendall(packet)
                 hdr = self._recv_exact(sock, 13)
                 if len(hdr) < 13 or hdr[:5] != b"ZBXD\x01":
                     return False
-                (resp_len,) = struct.unpack("<Q", hdr[5:13])
+                resp_len, _reserved = struct.unpack("<II", hdr[5:13])
                 body = self._recv_exact(sock, min(resp_len, 1024 * 1024))
                 parsed = json.loads(body.decode("utf-8"))
-                return parsed.get("response") == "success"
+                if parsed.get("response") != "success":
+                    return False
+                info = str(parsed.get("info") or "")
+                m = _FAILED_RE.search(info)
+                if m and int(m.group(1)) > 0:
+                    logger.warning(
+                        "Zabbix Trapper reported item failures on %s:%s: %s",
+                        host,
+                        self.config.port,
+                        info,
+                    )
+                    return False
+                return True
         except (OSError, TimeoutError, ValueError) as exc:
             logger.warning(
                 "Zabbix Trapper push to %s:%s failed: %s",
-                self.config.server,
+                host,
                 self.config.port,
                 exc,
             )

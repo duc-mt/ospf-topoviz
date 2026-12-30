@@ -25,7 +25,7 @@ from typing import Any
 import graphviz
 import networkx as nx
 
-from src import NETWORK_ID_PREFIX, TrackerError, node_sort_key
+from src import NETWORK_ID_PREFIX, TrackerError, node_sort_key, parse_bool
 from src.graph_engine import TopologyDiff, display_name
 
 logger = logging.getLogger(__name__)
@@ -248,9 +248,9 @@ class VisualOptions:
         options = cls(
             rankdir=str(rankdir_raw),
             router_shape=str(section.get("router_shape", "box3d")),
-            show_interfaces=bool(show_if_raw),
-            cost_weighted_lines=bool(cost_lines_raw),
-            area_clusters=bool(section.get("area_clusters", True)),
+            show_interfaces=parse_bool(show_if_raw, True),
+            cost_weighted_lines=parse_bool(cost_lines_raw, True),
+            area_clusters=parse_bool(section.get("area_clusters"), True),
             names={str(k): str(v) for k, v in names.items()},
             theme=str(section.get("theme", "light")).strip().lower(),
             theme_explicit="theme" in section,

@@ -55,7 +55,7 @@ class TelegramConfig:
 
         def _env_or_val(env_key: str, val: Any, default: Any = None) -> Any:
             env_val = os.getenv(env_key)
-            if env_val is not None:
+            if env_val is not None and env_val.strip() != "":
                 return env_val
             if val is not None:
                 return val
@@ -181,7 +181,7 @@ class TelegramNotifier(BaseNotifier):
     @staticmethod
     def _extract_target(metadata: dict[str, Any] | None) -> str:
         if metadata:
-            for key in ("target", "device", "router"):
+            for key in ("target", "device", "router", "source"):
                 if key in metadata:
                     return str(metadata[key])
         return "N/A"
@@ -582,6 +582,19 @@ class TelegramNotifier(BaseNotifier):
                         self._sanitize(attachment_path),
                     )
 
+            if valid_attachment:
+                mime, _ = mimetypes.guess_type(str(valid_attachment))
+                mime = mime or "application/octet-stream"
+                is_image = mime.startswith(
+                    "image/"
+                ) and valid_attachment.suffix.lower() in (
+                    ".png",
+                    ".jpg",
+                    ".jpeg",
+                )
+                if is_image and not self.config.send_image:
+                    valid_attachment = None
+
             sent = False
             if valid_attachment:
                 mime, _ = mimetypes.guess_type(str(valid_attachment))
@@ -599,7 +612,7 @@ class TelegramNotifier(BaseNotifier):
                 caption = self._build_bounded_html_text(
                     title, message, level, metadata, max_length=1024
                 )
-                if is_image and self.config.send_image:
+                if is_image:
                     sent = self._send_file(
                         endpoint="sendPhoto",
                         file_field="photo",
@@ -609,7 +622,6 @@ class TelegramNotifier(BaseNotifier):
                         caption=caption,
                     )
                 else:
-                    # Non-image document or image when send_image is False
                     sent = self._send_file(
                         endpoint="sendDocument",
                         file_field="document",
