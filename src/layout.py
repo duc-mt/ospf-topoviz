@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import ipaddress
 import math
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 
@@ -270,6 +270,8 @@ def _separate(
         moved = False
         for i, a in enumerate(ids):
             for b in ids[i + 1 :]:
+                if a in fixed and b in fixed:
+                    continue
                 (ax, ay), (bx, by) = pos[a], pos[b]
                 wa, ha = sizes[a]
                 wb, hb = sizes[b]
@@ -282,8 +284,6 @@ def _separate(
                     shift, dx, dy = ox, (1.0 if ax >= bx else -1.0), 0.0
                 else:
                     shift, dx, dy = oy, 0.0, (1.0 if ay >= by else -1.0)
-                if a in fixed and b in fixed:
-                    continue
                 share_a = 0.0 if a in fixed else (1.0 if b in fixed else 0.5)
                 share_b = 1.0 - share_a if b not in fixed else 0.0
                 pos[a] = (ax + dx * shift * share_a, ay + dy * shift * share_a)
@@ -401,29 +401,23 @@ def _layout_piece(
 
     # --- routers reached only through another router: one step further out
     centre = _centroid(list(hub_pos.values()))
-    pending = list(hubless)
-    for _ in range(len(pending) + 1):
-        progress = False
-        for r in list(pending):
-            parents = [
-                p for p in sorted(everything[r] & pool) if p in pos and p not in hub_set
-            ]
-            if not parents:
-                continue
-            parent = parents[0]
-            base = _angle(pos[parent][0] - centre[0], pos[parent][1] - centre[1])
-            siblings = [x for x in hubless if parent in everything[x] and x in pos]
-            theta = base + (len(siblings) % 2 * 2 - 1) * 0.55 * (
-                (len(siblings) + 1) // 2
-            )
+    unplaced = set(hubless)
+    sibling_count: dict[str, int] = defaultdict(int)
+    frontier = deque(sorted(n for n in pos if n not in hub_set))
+    while frontier and unplaced:
+        parent = frontier.popleft()
+        base = _angle(pos[parent][0] - centre[0], pos[parent][1] - centre[1])
+        for r in sorted(everything[parent] & unplaced):
+            k = sibling_count[parent]
+            sibling_count[parent] = k + 1
+            theta = base + (k % 2 * 2 - 1) * 0.55 * ((k + 1) // 2)
             pos[r] = (
                 pos[parent][0] + 190 * math.cos(theta),
                 pos[parent][1] + 190 * math.sin(theta),
             )
-            pending.remove(r)
-            progress = True
-        if not progress:
-            break
+            unplaced.remove(r)
+            frontier.append(r)
+    pending = [r for r in hubless if r in unplaced]
     if pending:  # linked to nothing placed: stack them under the piece
         low = max(y for _, y in pos.values()) + 200
         for k, r in enumerate(pending):
@@ -499,8 +493,16 @@ def _place_hubs(
                 force[a][1] -= fy
                 force[b][0] += fx
                 force[b][1] += fy
+        max_step = max(big * 0.5, 200.0) * cool
         for h in hubs:
-            pos[h] = (pos[h][0] + force[h][0] * cool, pos[h][1] + force[h][1] * cool)
+            dx = force[h][0] * cool
+            dy = force[h][1] * cool
+            mag = math.hypot(dx, dy)
+            if mag > max_step and mag > 0.0:
+                scale = max_step / mag
+                dx *= scale
+                dy *= scale
+            pos[h] = (pos[h][0] + dx, pos[h][1] + dy)
     cx, cy = _centroid(list(pos.values()))
     return {h: (x - cx, y - cy) for h, (x, y) in pos.items()}
 
@@ -774,6 +776,29 @@ def _home_areas(
     return home
 
 
+def _subtree_width(
+    area: str,
+    parent: Mapping[str, str | None],
+    boxes: Mapping[str, AreaBox],
+    _seen: set[str] | None = None,
+) -> float:
+    """Horizontal span needed by ``area`` and all descendant areas hanging beneath it."""
+    seen = set() if _seen is None else _seen
+    if area in seen:
+        return boxes[area].w
+    seen.add(area)
+    try:
+        children = sorted(a for a, p in parent.items() if p == area and a in boxes)
+        if not children:
+            return boxes[area].w
+        children_total = sum(
+            _subtree_width(c, parent, boxes, seen) for c in children
+        ) + SIDE_GAP * (len(children) - 1)
+        return max(boxes[area].w, children_total)
+    finally:
+        seen.remove(area)
+
+
 def _hang_children(
     area: str,
     parent: Mapping[str, str | None],
@@ -793,7 +818,8 @@ def _hang_children(
     if not children:
         return
     box = boxes[area]
-    total = sum(boxes[c].w for c in children) + SIDE_GAP * (len(children) - 1)
+    spans = {c: _subtree_width(c, parent, boxes) for c in children}
+    total = sum(spans.values()) + SIDE_GAP * (len(children) - 1)
     if total > box.w:
         shift = (total - box.w) / 2
         box.w = total
@@ -805,7 +831,7 @@ def _hang_children(
     cursor = box.x + (box.w - total) / 2
     top = box.y + box.h + AREA_GAP
     for child in children:
-        cb = boxes[child]
+        span = spans[child]
         put_area(child, cursor, top)
         placed.append(child)
         mine = sorted(
@@ -815,11 +841,11 @@ def _hang_children(
         )
         for k, n in enumerate(mine):
             final[n] = (
-                cb.x + cb.w / 2 + (k - (len(mine) - 1) / 2) * (ROUTER_SIZE[0] + 40),
+                cursor + span / 2 + (k - (len(mine) - 1) / 2) * (ROUTER_SIZE[0] + 40),
                 box.y + box.h,
             )
             on_border[n] = area
-        cursor += cb.w + SIDE_GAP
         _hang_children(
             child, parent, boxes, contents, borders, final, on_border, put_area, placed
         )
+        cursor += span + SIDE_GAP

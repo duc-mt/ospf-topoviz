@@ -271,6 +271,10 @@ _JUNOS_OPAQ_ROW = re.compile(
     r"^\s*OpaqArea\s+(\S+)\s+(\S+)\s+(0x[0-9a-fA-F]+|\S+)\s+(\d+)",
     re.IGNORECASE,
 )
+_JUNOS_OTHER_LSA_ROW = re.compile(
+    r"^\s*(?:Router|Network|Summary|ASBRSum|Extern|NSSA|OpaqLink|OpaqAS)\s+\*?\d+\.\d+\.\d+\.\d+\s+\d+\.\d+\.\d+\.\d+\s+0x[0-9a-fA-F]+",
+    re.IGNORECASE,
+)
 
 
 def parse_junos_opaque_te_text(raw: str) -> list[TeLinkLsa]:
@@ -323,6 +327,9 @@ def parse_junos_opaque_te_text(raw: str) -> list[TeLinkLsa]:
                 "unreserved": {},
             }
             continue
+        if _JUNOS_OTHER_LSA_ROW.match(line):
+            flush()
+            continue
         if cur is None:
             continue
         if m := re.search(
@@ -363,8 +370,8 @@ def parse_junos_opaque_te_text(raw: str) -> list[TeLinkLsa]:
         elif m := re.search(
             r"Shared risk link group[^:]*:\s*(.+)", line, re.IGNORECASE
         ):
-            for tok in re.findall(r"\b\d+\b", m.group(1)):
-                cur["srlgs"].add(int(tok))
+            for tok in re.findall(r"\b(?:0[xX][0-9a-fA-F]+|\d+)\b", m.group(1)):
+                cur["srlgs"].add(int(tok, 0))
         elif "Priority" in line:
             for pm in re.finditer(
                 r"Priority\s*([0-7])\s*:\s*([^,]+)", line, re.IGNORECASE

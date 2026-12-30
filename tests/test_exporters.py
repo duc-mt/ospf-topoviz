@@ -185,3 +185,92 @@ def test_loki_blocks_http_redirects_and_does_not_leak_tenant_header() -> None:
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_zabbix_trapper_handles_reserved_header_clock_failed_count_and_ipv6_brackets(
+    monkeypatch,
+) -> None:
+    import socket
+
+    def _run_with_response(resp_bytes: bytes, reserved: int = 0):
+        received: list[dict] = []
+
+        class Handler(socketserver.BaseRequestHandler):
+            def handle(self) -> None:
+                hdr = self.request.recv(13)
+                assert hdr[:5] == b"ZBXD\x01"
+                length, req_res = struct.unpack("<II", hdr[5:13])
+                assert req_res == 0
+                data = b""
+                while len(data) < length:
+                    chunk = self.request.recv(length - len(data))
+                    if not chunk:
+                        break
+                    data += chunk
+                received.append(json.loads(data.decode("utf-8")))
+                self.request.sendall(
+                    b"ZBXD\x01"
+                    + struct.pack("<II", len(resp_bytes), reserved)
+                    + resp_bytes
+                )
+
+        with socketserver.TCPServer(("127.0.0.1", 0), Handler) as srv:
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.handle_request, daemon=True)
+            t.start()
+            cfg = ZabbixConfig(
+                enabled=True, server="127.0.0.1", port=port, host="ospf-core"
+            )
+            ok = ZabbixExporter(cfg).export_events(_sample_events())
+            t.join(timeout=2)
+        return ok, received
+
+    ok, received = _run_with_response(
+        b'{"response":"success","info":"processed: 2; failed: 0; total: 2"}', reserved=1
+    )
+    assert ok is True
+    assert all(isinstance(item.get("clock"), int) for item in received[0]["data"])
+
+    ok_fail, _ = _run_with_response(
+        b'{"response":"success","info":"processed: 0; failed: 2; total: 2"}'
+    )
+    assert ok_fail is False
+
+    seen_hosts: list[str] = []
+    real_conn = socket.create_connection
+
+    def _spy_conn(addr, timeout=None):
+        seen_hosts.append(addr[0])
+        raise OSError("refused")
+
+    monkeypatch.setattr(socket, "create_connection", _spy_conn)
+    cfg6 = ZabbixConfig(enabled=True, server="[::1]", port=10051)
+    assert ZabbixExporter(cfg6).export_events(_sample_events()) is False
+    assert seen_hosts == ["::1"]
+    monkeypatch.setattr(socket, "create_connection", real_conn)
+
+
+def test_loki_ns_timestamp_exact_int64_and_naive_utc(monkeypatch) -> None:
+    import time
+    from datetime import UTC, datetime
+
+    iso_aware = "2026-10-27T12:34:56.123456+00:00"
+    dt = datetime(2026, 10, 27, 12, 34, 56, 123456, tzinfo=UTC)
+    delta = dt - datetime(1970, 1, 1, tzinfo=UTC)
+    want_ns = str(
+        (delta.days * 86_400 + delta.seconds) * 1_000_000_000
+        + delta.microseconds * 1_000
+    )
+    assert LokiExporter._ns_timestamp(iso_aware) == want_ns
+
+    monkeypatch.setenv("TZ", "Asia/Ho_Chi_Minh")
+    if hasattr(time, "tzset"):
+        time.tzset()
+    try:
+        assert LokiExporter._ns_timestamp(
+            "2026-10-27T12:34:56"
+        ) == LokiExporter._ns_timestamp("2026-10-27T12:34:56+00:00")
+    finally:
+        monkeypatch.undo()
+        if hasattr(time, "tzset"):
+            time.tzset()

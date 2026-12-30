@@ -345,3 +345,40 @@ def test_atomic_write_text_uses_unique_temp_files_across_concurrent_writers(
     secret = tmp_path / "secret.txt"
     atomic_write_text(secret, "token", mode=0o600)
     assert (secret.stat().st_mode & 0o777) == 0o600
+
+
+def test_history_retention_keeps_exact_max_runs_with_seq_gaps(tmp_path):
+    engine = engine_in(tmp_path, history=HistoryConfig(enabled=True, max_runs=3))
+    graph = engine.build_graph(topology())
+    store = engine.history
+    assert store is not None
+
+    def make_diff(node_id: str) -> TopologyDiff:
+        return TopologyDiff(
+            baseline_available=True,
+            added_nodes=[{"id": node_id, "type": "router", "areas": ["0.0.0.0"]}],
+        )
+
+    store.record(graph, make_diff("10.9.0.1"), run_id="20261201T000001Z-00000001")
+    store.record(graph, make_diff("10.9.0.2"), run_id="20261201T000002Z-00000002")
+    store.record(graph, make_diff("10.9.0.3"), run_id="20261201T000003Z-00000003")
+
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            "UPDATE runs SET seq = 100 WHERE run_id = ?",
+            ("20261201T000003Z-00000003",),
+        )
+        conn.commit()
+
+    store.record(graph, make_diff("10.9.0.4"), run_id="20261201T000004Z-00000004")
+
+    assert store.count() == 3
+    kept_ids = [r["run_id"] for r in store.list_runs(10)]
+    assert kept_ids == [
+        "20261201T000004Z-00000004",
+        "20261201T000003Z-00000003",
+        "20261201T000002Z-00000002",
+    ]
+    events, total = store.query_events(limit=50)
+    assert total == 3
+    assert "20261201T000001Z-00000001" not in {e["run_id"] for e in events}

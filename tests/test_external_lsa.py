@@ -488,3 +488,57 @@ def test_a_healthy_topology_has_no_asbr_findings():
     assert not [
         f for f in report.findings if f.kind in (ASBR_UNKNOWN, ASBR_UNREACHABLE)
     ]
+
+
+def test_headerless_raw_nssa_classifies_as_type7_nssa():
+    from pathlib import Path
+
+    from src.vendors.cisco_style import CiscoStyleTextAdapter
+
+    sample = (
+        Path(__file__).resolve().parent.parent
+        / "samples"
+        / "vyos"
+        / "external_lsdb.txt"
+    ).read_text(encoding="utf-8")
+    # Strip the "AS External Link States" header so there is no NSSA/Type-7 header either
+    headerless = sample.replace("AS External Link States", "")
+    type5, type7 = CiscoStyleTextAdapter("VyOS/FRR").parse_external(
+        "", headerless, None
+    )
+    assert type5 == []
+    assert len(type7) >= 1
+    assert any(ext.metric_type == "N2" and ext.is_nssa for ext in type7)
+
+
+def test_external_lsa_preserves_first_mtid_metric_and_parses_hex_route_tag():
+    from src.vendors.cisco_style import CiscoStyleTextAdapter
+
+    raw = """       OSPF Router with ID (10.0.0.1)
+
+                AS External Link States
+
+  LS age: 100
+  LS Type: AS-external-LSA
+  Link State ID: 172.16.50.0 (External Network Number)
+  Advertising Router: 10.0.0.3
+  LS Seq Number: 80000002
+  Network Mask: /24
+        Metric Type: 1 (Comparable directly to link state metric)
+        TOS: 0
+        Metric: 20
+        Forward Address: 0.0.0.0
+        External Route Tag: 0x64
+        Metric Type: 2 (Larger than any link state path)
+        TOS: 1
+        Metric: 99
+        Forward Address: 10.9.9.9
+        External Route Tag: 0x1
+"""
+    type5, type7 = CiscoStyleTextAdapter("VyOS/FRR").parse_external(raw, "", None)
+    assert type7 == [] and len(type5) == 1
+    ext = type5[0]
+    assert ext.metric_type == "E1"
+    assert ext.metric == 20
+    assert ext.forwarding_address == "0.0.0.0"
+    assert ext.tag == 0x64

@@ -633,3 +633,34 @@ def test_router_lsdb_failure_is_still_fatal(tmp_path, monkeypatch):
     conn = _Conn({"router": ""})
     with pytest.raises(PollerError):
         _poller(tmp_path, monkeypatch, conn).poll()
+
+
+def test_code_style_route_regex_avoids_quadratic_redos():
+    import time
+
+    for payload in ("O" + " " * 15000 + "x\n", "O" + " a" * 4000 + "\n"):
+        start = time.perf_counter()
+        result = parse_routes("ios", payload)
+        elapsed = time.perf_counter() - start
+        assert result == []
+        assert elapsed < 0.2, f"ReDoS backtracking took {elapsed:.3f}s"
+
+
+def test_ios_route_uptime_over_one_year_is_not_misparsed_as_interface():
+    raw = "O E2     172.16.0.0/16 [110/20] via 10.12.0.2, 1y02w, GigabitEthernet0/1\n"
+    [route] = parse_routes("ios", raw)
+    assert route.next_hops == [NextHop(ip="10.12.0.2", interface="GigabitEthernet0/1")]
+
+
+def test_nxos_respects_best_path_star_and_excludes_non_best_via_from_active_ecmp():
+    raw = """10.1.1.0/24, ubest/mbest: 1/0
+    *via 10.12.0.2, Eth1/1, [110/60], 00:05:23, ospf-1, inter
+     via 10.13.0.3, Eth1/2, [110/80], 00:05:23, ospf-1, inter
+10.2.2.0/24, ubest/mbest: 1/0
+     via 10.12.0.2, Eth1/1, [110/40], 00:05:23, ospf-1, intra
+"""
+    routes = _by_cidr(parse_routes("nxos", raw))
+    assert routes["10.1.1.0/24"].active is True
+    assert routes["10.1.1.0/24"].metric == 60
+    assert _hops(routes["10.1.1.0/24"]) == [("10.12.0.2", "Eth1/1")]
+    assert routes["10.2.2.0/24"].active is False

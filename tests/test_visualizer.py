@@ -541,3 +541,70 @@ def test_link_is_new_when_every_direction_that_exists_is_new():
     assert COLOR_ADDED in _only_edge_line(
         _src(g, TopologyDiff(baseline_available=True, added_edges=both))
     )
+
+
+def test_half_removed_link_shows_live_side_label_not_removed_side():
+    g = nx.DiGraph()
+    g.add_node("10.0.0.1", type="router", resolved=True, areas=["0.0.0.0"])
+    g.add_node("10.0.0.2", type="router", resolved=True, areas=["0.0.0.0"])
+    g.add_edge(
+        "10.0.0.1",
+        "10.0.0.2",
+        metric=20,
+        link_type="point-to-point",
+        link_state="one-way",
+        area="0.0.0.0",
+    )
+    diff = TopologyDiff(
+        baseline_available=True,
+        removed_edges=[
+            {
+                "source": "10.0.0.2",
+                "target": "10.0.0.1",
+                "source_label": "10.0.0.2",
+                "target_label": "10.0.0.1",
+                "metric": 10,
+                "link_type": "point-to-point",
+                "area": "0.0.0.0",
+            }
+        ],
+    )
+    line = _only_edge_line(_src(g, diff))
+    assert "20" in line
+    assert "headlabel=10" not in line and 'headlabel="10"' not in line
+    assert "taillabel=10" not in line and 'taillabel="10"' not in line
+
+
+def test_render_preserves_uppercase_extension_and_cleans_scratch_on_error(
+    tmp_path, monkeypatch
+):
+    from pathlib import Path
+
+    import graphviz
+
+    target = tmp_path / "TOPO.PNG"
+    viz = TopologyVisualizer(target)
+    g = _graph()
+    diff = TopologyDiff()
+
+    def fake_ok(self, filename=None, directory=None, cleanup=False):
+        out = Path(directory) / f"{filename}.png"
+        out.write_bytes(b"PNG")
+        return str(out)
+
+    monkeypatch.setattr(graphviz.Graph, "render", fake_ok)
+    rendered = viz.render(g, diff)
+    assert rendered == target
+    assert target.exists()
+    assert not (tmp_path / "TOPO.png").exists()
+
+    def fake_fail(self, filename=None, directory=None, cleanup=False):
+        (Path(directory) / filename).write_text("graph {}", encoding="utf-8")
+        (Path(directory) / f"{filename}.png").write_bytes(b"partial")
+        raise graphviz.CalledProcessError(1, ["dot"])
+
+    monkeypatch.setattr(graphviz.Graph, "render", fake_fail)
+    with pytest.raises(VisualizationError):
+        viz.render(g, diff)
+    leftovers = [p.name for p in tmp_path.iterdir() if p.name.startswith(".TOPO.")]
+    assert leftovers == []

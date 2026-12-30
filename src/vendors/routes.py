@@ -37,7 +37,9 @@ from src.vendors.base import (
 logger = logging.getLogger(__name__)
 
 _IP = r"\d{1,3}(?:\.\d{1,3}){3}"
-_UPTIME = re.compile(r"^(?:\d+[wdhms])+$|^\d+:\d+:\d+$")  # 00:05:23, 1d02h, 3w2d
+_UPTIME = re.compile(
+    r"^(?:\d+[ywdhms])+$|^\d+:\d+:\d+$"
+)  # 00:05:23, 1d02h, 3w2d, 1y02w
 _NOT_INTERFACE = re.compile(r"^(?:weight|tag|label|metric|onlink)\b")
 _CODE_TYPES = {
     "": ROUTE_INTRA,
@@ -58,7 +60,8 @@ _NX_TYPES = {
 
 # IOS / EOS / FRR: "<codes> <prefix>[/len] [ad/metric] <next-hop text>"
 _ROUTE = re.compile(
-    rf"^\s*(?P<codes>[A-Za-z][A-Za-z0-9*>+%\s]*?)\s+(?P<prefix>{_IP})(?:/(?P<len>\d{{1,2}}))?"
+    rf"^\s*(?P<codes>[A-Za-z][A-Za-z0-9*>+%]*(?:[ \t]+[A-Za-z0-9*>+%]{{1,4}}){{0,2}})"
+    rf"[ \t]+(?P<prefix>{_IP})(?:/(?P<len>\d{{1,2}}))?"
     r"\s+\[(?P<ad>\d+)/(?P<metric>\d+)\](?P<rest>.*)$"
 )
 _CONTINUATION = re.compile(r"^\s+\*?\s*(?:\[\d+/\d+\]\s+)?(?P<rest>via\s+.*)$")
@@ -176,13 +179,16 @@ def _parse_code_style(raw: str, frr: bool) -> list[OSPFRoute]:
 
 
 def _parse_nxos(raw: str, process_id: str | None) -> list[OSPFRoute]:
-    routes: dict[str, OSPFRoute] = {}
+    order: list[str] = []
+    seen_order: set[str] = set()
+    best_routes: dict[str, OSPFRoute] = {}
+    inactive_routes: dict[str, OSPFRoute] = {}
     prefix: str | None = None
     for line in raw.splitlines():
         if m := re.match(rf"^\s*({_IP}/\d{{1,2}}),\s+ubest/mbest", line):
             prefix = m.group(1)
             continue
-        m = re.match(r"^\s*\*?via\s+(?P<body>.+)$", line)
+        m = re.match(r"^\s*(?P<best>\*)?via\s+(?P<body>.+)$", line)
         if not (m and prefix):
             continue
         tokens = [t.strip() for t in m.group("body").split(",")]
@@ -208,7 +214,9 @@ def _parse_nxos(raw: str, process_id: str | None) -> list[OSPFRoute]:
         )
         if _is_multicast(prefix.split("/")[0]):
             continue
-        route = routes.get(prefix)
+        is_best = bool(m.group("best"))
+        bucket = best_routes if is_best else inactive_routes
+        route = bucket.get(prefix)
         if route is None:
             route = _build_route_or_skip(
                 prefix,
@@ -217,12 +225,16 @@ def _parse_nxos(raw: str, process_id: str | None) -> list[OSPFRoute]:
                 tag=tag,
                 distance=distance,
                 process_id=source.group(1),
+                active=is_best,
             )
             if route is None:
                 continue
-            routes[prefix] = route
+            bucket[prefix] = route
+            if prefix not in seen_order:
+                seen_order.add(prefix)
+                order.append(prefix)
         route.next_hops.append(hop)
-    return list(routes.values())
+    return [best_routes[p] if p in best_routes else inactive_routes[p] for p in order]
 
 
 def _parse_junos(raw: str) -> list[OSPFRoute]:

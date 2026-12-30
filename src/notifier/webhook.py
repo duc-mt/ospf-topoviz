@@ -11,6 +11,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from src import __version__
 from src.events import TopologyEvent
 from src.notifier.base import (
     BaseNotifier,
@@ -22,6 +23,40 @@ from src.notifier.base import (
 from src.notifier.telegram import SEVERITY_LEVELS
 
 logger = logging.getLogger("ospf_tracker.notifier.webhook")
+
+_DISCORD_MAX_CONTENT = 2000
+_SLACK_MAX_SECTION = 3000
+
+
+def _escape_slack_mrkdwn(text: str) -> str:
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _truncate_plain(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    if limit <= 3:
+        return text[: max(limit, 0)]
+    return text[: limit - 3] + "..."
+
+
+def _fit_slack_section(title: str, tag: str, message: str, limit: int) -> str:
+    esc_title = _escape_slack_mrkdwn(title)
+    prefix = f"*{esc_title}* (`{tag}`)\n"
+    full = prefix + _escape_slack_mrkdwn(message)
+    if len(full) <= limit:
+        return full
+    lo, hi = 0, len(message)
+    best = _truncate_plain(prefix, limit)
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        candidate = prefix + _escape_slack_mrkdwn(message[:mid]) + "..."
+        if len(candidate) <= limit:
+            best = candidate
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best
 
 
 @dataclass
@@ -91,14 +126,17 @@ class WebhookNotifier(BaseNotifier):
         tag = level.upper()
         fmt = self.config.format
         if fmt == "slack":
+            esc_title = _escape_slack_mrkdwn(title)
             return {
-                "text": f"*{title}* [{tag}]",
+                "text": _truncate_plain(f"*{esc_title}* [{tag}]", _SLACK_MAX_SECTION),
                 "blocks": [
                     {
                         "type": "section",
                         "text": {
                             "type": "mrkdwn",
-                            "text": f"*{title}* (`{tag}`)\n{message}",
+                            "text": _fit_slack_section(
+                                title, tag, message, _SLACK_MAX_SECTION
+                            ),
                         },
                     }
                 ],
@@ -118,7 +156,11 @@ class WebhookNotifier(BaseNotifier):
                 "text": message,
             }
         if fmt == "discord":
-            return {"content": f"**[{tag}] {title}**\n{message}"}
+            return {
+                "content": _truncate_plain(
+                    f"**[{tag}] {title}**\n{message}", _DISCORD_MAX_CONTENT
+                )
+            }
         return {
             "title": title,
             "message": message,
@@ -157,6 +199,8 @@ class WebhookNotifier(BaseNotifier):
             "Content-Type": "application/json; charset=utf-8",
             **self.config.headers,
         }
+        if not any(k.lower() == "user-agent" for k in headers):
+            headers["User-Agent"] = f"ospf-topoviz/{__version__}"
         req = urllib.request.Request(
             self.config.url, data=body, headers=headers, method="POST"
         )

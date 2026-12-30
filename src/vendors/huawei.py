@@ -179,7 +179,7 @@ class HuaweiAdapter(LsdbAdapter):
                 process = m.group(1)
                 processes.add(process)
                 own_ids.append((process, m.group(2)))
-                cur, link = None, None
+                area, cur, link = DEFAULT_AREA, None, None
                 continue
             if m := _AREA.match(line):
                 area, cur, link = m.group(1), None, None

@@ -762,3 +762,32 @@ def test_cli_dispatches_alerts_after_releasing_poll_lock(
     assert rc == cli.EXIT_OK
     assert len(observed) == 1
     assert observed[0] == (False, True)
+
+
+def test_test_telegram_flag_succeeds_when_min_severity_is_critical_and_sets_target_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    notifier = TelegramNotifier(
+        TelegramConfig(
+            enabled=True,
+            bot_token="123:TEST",
+            chat_id="456",
+            min_severity="critical",
+            cooldown_seconds=0,
+        )
+    )
+    captured: list[dict] = []
+
+    def _fake_http(endpoint: str, data=None, headers=None, timeout=10):
+        captured.append({"endpoint": endpoint, "payload": json.loads(data.decode())})
+        return {"ok": True}
+
+    monkeypatch.setattr(notifier, "_http_request", _fake_http)
+    monkeypatch.setattr(cli, "build_telegram_notifier", lambda settings=None: notifier)
+    assert cli.main(["--test-telegram"]) == cli.EXIT_OK
+    assert len(captured) == 1
+    text = captured[0]["payload"]["text"]
+    assert "Manual CLI" in text
+    assert "Operational" in text

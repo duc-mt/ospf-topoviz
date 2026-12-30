@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from src.config import ENV_OVERRIDES, device_entries
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -363,3 +365,39 @@ def test_cron_script_locks_inside_data_dir_not_tmp(tmp_path) -> None:
     )
     assert res.returncode == 0, res.stderr
     assert (tmp_path / "data" / ".cron.lock").exists()
+
+
+@pytest.mark.parametrize("raw_false", ["false", "0", "no", "off"])
+def test_string_false_booleans_in_options_parse_as_false(raw_false: str) -> None:
+    from src.config import SeedsOptions
+    from src.poller import PollingOptions
+    from src.visualizer import VisualOptions
+
+    assert (
+        SeedsOptions.from_settings({"seeds": {"require_all": raw_false}}).require_all
+        is False
+    )
+    poll_opts = PollingOptions.from_settings(
+        {
+            "require_all": raw_false,
+            "neighbors": raw_false,
+            "routes": raw_false,
+            "external": raw_false,
+            "opaque_te": raw_false,
+        }
+    )
+    assert poll_opts.require_all is False
+    assert poll_opts.neighbors is False
+    assert poll_opts.routes is False
+    assert poll_opts.external is False
+    assert poll_opts.opaque_te is False
+    vis_opts = VisualOptions.from_settings(
+        {
+            "show_interfaces": raw_false,
+            "cost_weighted_lines": raw_false,
+            "area_clusters": raw_false,
+        }
+    )
+    assert vis_opts.show_interfaces is False
+    assert vis_opts.cost_weighted_lines is False
+    assert vis_opts.area_clusters is False

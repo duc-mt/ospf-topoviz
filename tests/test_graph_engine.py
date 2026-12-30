@@ -452,3 +452,40 @@ def test_rotate_state_skips_corrupt_current_and_preserves_valid_previous(tmp_pat
     engine.current_path.write_text("{corrupt", encoding="utf-8")
     assert engine.rotate_state() is False
     assert engine.previous_path.read_text(encoding="utf-8") == valid_prev
+
+
+def test_filter_graph_by_area_excludes_cross_area_abr_adjacency_issues():
+    import networkx as nx
+
+    from src.graph_engine import filter_graph_by_area
+
+    g = nx.DiGraph()
+    g.add_node("1.1.1.1", type="router", areas=["0.0.0.0", "0.0.0.1"])
+    g.add_node("2.2.2.2", type="router", areas=["0.0.0.0"])
+    g.add_node("3.3.3.3", type="router", areas=["0.0.0.1"])
+    g.add_node("4.4.4.4", type="router", areas=["0.0.0.0", "0.0.0.1"])
+    g.add_edge("1.1.1.1", "2.2.2.2", metric=10, area="0.0.0.0")
+    g.add_edge("1.1.1.1", "3.3.3.3", metric=10, area="0.0.0.1")
+    g.add_edge("1.1.1.1", "4.4.4.4", metric=10, area="0.0.0.0")
+    g.graph["areas"] = ["0.0.0.0", "0.0.0.1"]
+    g.graph["adjacency_issues"] = [
+        {
+            "router": "1.1.1.1",
+            "neighbor": "2.2.2.2",
+            "state": "ExStart",
+            "in_lsdb": True,
+        },
+        {"router": "1.1.1.1", "neighbor": "3.3.3.3", "state": "Init", "in_lsdb": True},
+        {
+            "router": "1.1.1.1",
+            "neighbor": "4.4.4.4",
+            "area": "0.0.0.1",
+            "state": "2-Way",
+            "in_lsdb": True,
+        },
+        {"router": "1.1.1.1", "neighbor": "9.9.9.9", "state": "Init", "in_lsdb": False},
+    ]
+
+    view = filter_graph_by_area(g, "0.0.0.0")
+    neighbors = [i["neighbor"] for i in view.graph["adjacency_issues"]]
+    assert neighbors == ["2.2.2.2", "9.9.9.9"]

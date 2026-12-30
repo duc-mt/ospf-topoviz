@@ -229,3 +229,62 @@ def test_webhook_blocks_http_redirects_and_does_not_leak_auth_header() -> None:
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_discord_webhook_sets_custom_user_agent_and_truncates_to_2000_chars() -> None:
+    import json
+    from unittest.mock import MagicMock, patch
+
+    notifier = WebhookNotifier(
+        WebhookConfig(
+            name="disc",
+            enabled=True,
+            url="https://discord.example/api/webhooks/1/2",
+            format="discord",
+        )
+    )
+    mock_resp = MagicMock()
+    mock_resp.status = 204
+    mock_resp.__enter__.return_value = mock_resp
+    with patch("urllib.request.OpenerDirector.open", return_value=mock_resp) as m_open:
+        assert notifier.send_alert("T", "x" * 2500, level="critical") is True
+    req = m_open.call_args[0][0]
+    ua = req.get_header("User-agent")
+    assert ua and ua.startswith("ospf-topoviz/")
+    body = json.loads(req.data.decode("utf-8"))
+    assert len(body["content"]) <= 2000
+
+    custom = WebhookNotifier(
+        WebhookConfig(
+            name="disc-custom",
+            enabled=True,
+            url="https://discord.example/api/webhooks/1/2",
+            format="discord",
+            headers={"User-Agent": "custom/1"},
+        )
+    )
+    with patch("urllib.request.OpenerDirector.open", return_value=mock_resp) as m_open2:
+        assert custom.send_alert("T", "ok", level="critical") is True
+    assert m_open2.call_args[0][0].get_header("User-agent") == "custom/1"
+
+
+def test_slack_webhook_escapes_mrkdwn_and_truncates_section_to_3000_chars() -> None:
+    notifier = WebhookNotifier(
+        WebhookConfig(
+            name="sl", enabled=True, url="https://hooks.slack.example/1", format="slack"
+        )
+    )
+    payload = notifier.format_payload(
+        "Alert <1>", "<script>&> " + ("a&b " * 900), "critical"
+    )
+    sec_text = payload["blocks"][0]["text"]["text"]
+    assert "<script>" not in sec_text
+    assert "&lt;script&gt;&amp;&gt;" in sec_text
+    assert "&lt;1&gt;" in sec_text
+    assert len(sec_text) <= 3000
+    # Ensure no dangling truncated HTML entity at the end
+    assert (
+        not sec_text.endswith("&")
+        and not sec_text.endswith("&l")
+        and not sec_text.endswith("&a")
+    )

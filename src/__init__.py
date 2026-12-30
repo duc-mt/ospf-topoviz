@@ -18,8 +18,24 @@ import ipaddress
 import os
 import tempfile
 from pathlib import Path
+from typing import Any
 
 __version__ = "1.0.0"
+
+
+def parse_bool(value: Any, default: bool = False) -> bool:
+    """Parse booleans from YAML values or string flags."""
+    if value is None:
+        return default
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in ("true", "1", "yes", "on"):
+            return True
+        if norm in ("false", "0", "no", "off", ""):
+            return False
+        return default
+    return bool(value)
+
 
 #: Transit-network nodes are keyed by the DR's interface address. A router-ID can
 #: legitimately equal that same address (RID = highest interface IP when no

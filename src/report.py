@@ -55,6 +55,98 @@ def _cell_len(text: str) -> int:
     return count
 
 
+_ANSI_SGR_RE = re.compile(r"\033\[[0-9;]*m")
+
+
+def _wrap_ansi(text: str, width: int) -> list[str]:
+    """Wrap ``text`` to ``width`` visible characters without splitting ANSI SGR codes."""
+    if not text:
+        return [""]
+    if width <= 0:
+        return [text]
+    if "\033" not in text:
+        return textwrap.wrap(text, width=width, break_long_words=True) or [""]
+
+    styled: list[tuple[str, str]] = []
+    active = ""
+    pos = 0
+    for match in _ANSI_SGR_RE.finditer(text):
+        for ch in text[pos : match.start()]:
+            styled.append((ch, active))
+        code = match.group(0)
+        active = "" if code in ("\033[0m", "\033[m") else (active + code)
+        pos = match.end()
+    for ch in text[pos:]:
+        styled.append((ch, active))
+
+    if not styled:
+        return [""]
+
+    chunks: list[list[tuple[str, str]]] = []
+    idx = 0
+    n = len(styled)
+    while idx < n:
+        while idx < n and styled[idx][0].isspace():
+            idx += 1
+        if idx >= n:
+            break
+        end = idx
+        while end < n and not styled[end][0].isspace():
+            end += 1
+        chunks.append(styled[idx:end])
+        idx = end
+
+    if not chunks:
+        return [""]
+
+    wrapped_lines: list[list[tuple[str, str]]] = []
+    current: list[tuple[str, str]] = []
+    for word in chunks:
+        if not current:
+            if len(word) <= width:
+                current = list(word)
+            else:
+                for start in range(0, len(word), width):
+                    part = word[start : start + width]
+                    if start + width < len(word):
+                        wrapped_lines.append(part)
+                    else:
+                        current = part
+        elif len(current) + 1 + len(word) <= width:
+            current.append((" ", current[-1][1]))
+            current.extend(word)
+        else:
+            wrapped_lines.append(current)
+            if len(word) <= width:
+                current = list(word)
+            else:
+                current = []
+                for start in range(0, len(word), width):
+                    part = word[start : start + width]
+                    if start + width < len(word):
+                        wrapped_lines.append(part)
+                    else:
+                        current = part
+    if current:
+        wrapped_lines.append(current)
+
+    rendered: list[str] = []
+    for line in wrapped_lines:
+        out: list[str] = []
+        cur_sgr = ""
+        for ch, sgr in line:
+            if sgr != cur_sgr:
+                out.append(
+                    ANSI_RESET if not sgr else (ANSI_RESET + sgr if cur_sgr else sgr)
+                )
+                cur_sgr = sgr
+            out.append(ch)
+        if cur_sgr:
+            out.append(ANSI_RESET)
+        rendered.append("".join(out))
+    return rendered or [""]
+
+
 def render_table(
     headers: Sequence[str],
     rows: Sequence[Sequence[str]],
@@ -132,8 +224,7 @@ def render_table(
             target_w = widths[c_idx]
             sublines = []
             for raw_line in cell_val.split("\n"):
-                wrapped = textwrap.wrap(raw_line, width=target_w, break_long_words=True)
-                sublines.extend(wrapped if wrapped else [""])
+                sublines.extend(_wrap_ansi(raw_line, target_w))
             col_lines.append(sublines)
 
         row_height = max((len(cl) for cl in col_lines), default=1)
@@ -471,8 +562,13 @@ def render_quality_table(
         colors.append([None, None, None, None, ANSI_RED])
 
     for node in stale:
-        minutes = graph.nodes[node].get("lsa_age", 0) // 60
-        rows.append([node, "-", "-", f"{minutes}m old", "⏱ STALE LSA"])
+        age = graph.nodes[node].get("lsa_age")
+        age_txt = (
+            f"{int(age) // 60}m old"
+            if isinstance(age, (int, float)) and not isinstance(age, bool)
+            else "unknown age"
+        )
+        rows.append([node, "-", "-", age_txt, "⏱ STALE LSA"])
         colors.append([None, None, None, None, ANSI_YELLOW])
 
     if one_way:
@@ -762,6 +858,33 @@ def render_trace(trace, graph) -> str:
                         "stub",
                         str(stub["metric"]),
                         str(total),
+                    ]
+                )
+        elif trace.origins and trace.origins[0]["kind"] == "external":
+            ext = next(
+                (
+                    e
+                    for e in (getattr(trace, "externals", ()) or ())
+                    if e.get("selected") and e.get("asbr") == path[-1]
+                ),
+                None,
+            ) or next(
+                (o for o in trace.origins if o["node"] == path[-1]),
+                None,
+            )
+            if ext:
+                ext_metric = int(ext["metric"])
+                metric_type = str(ext.get("metric_type") or "E2")
+                final_total = (
+                    total + ext_metric if metric_type in ("E1", "N1") else ext_metric
+                )
+                rows.append(
+                    [
+                        str(len(path)),
+                        trace.prefix or "-",
+                        f"external ({metric_type})",
+                        str(ext_metric),
+                        str(final_total),
                     ]
                 )
         out += (

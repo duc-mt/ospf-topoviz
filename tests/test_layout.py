@@ -409,3 +409,106 @@ def test_compute_layout_recognizes_integer_zero_as_backbone():
     by_id = {box.id: box for box in layout.areas}
     assert by_id["0"].backbone is True
     assert by_id["0.0.0.1"].backbone is False
+
+
+def test_separate_exits_immediately_when_only_fixed_nodes_overlap():
+    from src.layout import _separate
+
+    class CountingSizes:
+        def __init__(self, data):
+            self._data = data
+            self.lookups = 0
+
+        def __getitem__(self, key):
+            self.lookups += 1
+            return self._data[key]
+
+    pos = {"A": (0.0, 0.0), "B": (1.0, 1.0)}
+    sizes = CountingSizes({"A": (100.0, 60.0), "B": (100.0, 60.0)})
+    _separate(pos, sizes, fixed={"A", "B"}, rounds=80)
+    assert sizes.lookups == 0
+    assert pos == {"A": (0.0, 0.0), "B": (1.0, 1.0)}
+
+
+def test_hubless_chain_layout_scales_linearly(monkeypatch):
+    import time
+
+    monkeypatch.setattr("src.layout._separate", lambda *a, **kw: None)
+    nodes = {"net-0": NodeSpec("network", (A0,)), "r0000": NodeSpec("router", (A0,))}
+    links = [("net-0", "r0000")]
+    prev = "r0000"
+    for i in range(1, 1001):
+        rid = f"r{9999 - i:04d}"
+        nodes[rid] = NodeSpec("router", (A0,))
+        links.append((prev, rid))
+        prev = rid
+
+    started = time.perf_counter()
+    layout = compute_layout(nodes, links)
+    elapsed = time.perf_counter() - started
+    assert elapsed < 0.15, f"hubless chain layout took {elapsed:.3f}s"
+    assert len(layout.positions) == len(nodes)
+    assert all(
+        math.isfinite(x) and math.isfinite(y) for x, y in layout.positions.values()
+    )
+
+
+def test_place_hubs_stays_finite_with_many_strongly_coupled_hubs():
+    from src.layout import _place_hubs
+
+    hubs = [f"h{i:02d}" for i in range(25)]
+    radius = dict.fromkeys(hubs, 200.0)
+    shared = {
+        (hubs[i], hubs[j]): 10
+        for i in range(len(hubs))
+        for j in range(i + 1, len(hubs))
+    }
+    pos = _place_hubs(hubs, radius, shared)
+    assert len(pos) == 25
+    assert all(
+        math.isfinite(x) and math.isfinite(y) and abs(x) < 1e6 and abs(y) < 1e6
+        for x, y in pos.values()
+    )
+
+
+def test_three_level_area_hierarchy_boxes_do_not_overlap():
+    nodes = {}
+    links = []
+
+    def add_area(area: str, router_count: int) -> str:
+        hub = f"net-{area}"
+        nodes[hub] = NodeSpec("network", (area,))
+        for i in range(router_count):
+            rid = f"r-{area}-{i}"
+            nodes[rid] = NodeSpec("router", (area,))
+            links.append((hub, rid))
+        return hub
+
+    h0 = add_area("0.0.0.0", 2)
+    h1 = add_area("0.0.0.1", 1)
+    h2 = add_area("0.0.0.2", 2)
+    h3 = add_area("0.0.0.3", 8)
+    h4 = add_area("0.0.0.4", 8)
+
+    for abr, areas, hubs in (
+        ("abr-01", ("0.0.0.0", "0.0.0.1"), (h0, h1)),
+        ("abr-02", ("0.0.0.0", "0.0.0.2"), (h0, h2)),
+        ("abr-13", ("0.0.0.1", "0.0.0.3"), (h1, h3)),
+        ("abr-14", ("0.0.0.1", "0.0.0.4"), (h1, h4)),
+    ):
+        nodes[abr] = NodeSpec("router", areas)
+        for h in hubs:
+            links.append((abr, h))
+
+    layout = compute_layout(nodes, links)
+    boxes = layout.areas
+    assert len(boxes) == 5
+    for i, a in enumerate(boxes):
+        for b in boxes[i + 1 :]:
+            overlaps = (
+                a.x < b.x + b.w
+                and b.x < a.x + a.w
+                and a.y < b.y + b.h
+                and b.y < a.y + a.h
+            )
+            assert not overlaps, f"Area boxes overlap: {a} vs {b}"

@@ -57,18 +57,11 @@ def render_prometheus_metrics(
     runs_total = 0
     event_totals: dict[tuple[str, str], int] = {}
     if history is not None:
-        runs_total = history.count()
+        runs_total, event_totals = history.metric_counters()
         latest = history.list_runs(1)
         if latest:
             for sev, n in (latest[0].get("finding_counts") or {}).items():
                 finding_counts[sev] = finding_counts.get(sev, 0) + int(n)
-        rows = history._select(
-            "SELECT event_name, object_status, COUNT(*) AS n FROM events GROUP BY event_name, object_status"
-        )
-        for row in rows:
-            event_totals[(str(row["event_name"]), str(row["object_status"]))] = int(
-                row["n"]
-            )
 
     lines.append(
         "# HELP ospf_topoviz_findings Active findings by severity on the latest accepted run."

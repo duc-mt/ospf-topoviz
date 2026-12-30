@@ -426,3 +426,36 @@ def test_genie_cisco_and_junos_missing_ids_do_not_create_none_or_empty_nodes():
     assert j_lsdb.router_lsas[0].links == []
     assert [n.address for n in j_lsdb.network_lsas] == ["192.168.1.1"]
     assert j_lsdb.network_lsas[0].attached == ["10.0.0.1"]
+
+
+def test_genie_cisco_own_router_id_filters_vrf_and_process_id() -> None:
+    from src.vendors.genie_cisco import GenieCiscoAdapter
+
+    mixed = (
+        "OSPF Router with ID (10.9.9.9) (Process ID 1) (VRF red)\n"
+        "OSPF Router with ID (10.0.0.1) (Process ID 1)\n"
+    )
+    assert GenieCiscoAdapter._own_router_id(mixed, "1") == "10.0.0.1"
+    assert GenieCiscoAdapter._own_router_id(mixed, "2") is None
+
+    vrf_only = "OSPF Router with ID (10.9.9.9) (Process ID 1) (VRF red)\n"
+    assert GenieCiscoAdapter._own_router_id(vrf_only, None) is None
+
+
+def test_huawei_scan_resets_area_on_new_process_banner() -> None:
+    from src.vendors.huawei import HuaweiAdapter
+
+    raw = """OSPF Process 1 with Router ID 10.0.0.1
+Area: 0.0.0.1
+Type : Router
+Ls id : 10.0.0.1
+Adv rtr : 10.0.0.1
+OSPF Process 2 with Router ID 10.0.0.2
+Type : Router
+Ls id : 10.0.0.2
+Adv rtr : 10.0.0.2
+"""
+    lsas, _procs, _own = HuaweiAdapter._scan(raw)
+    assert len(lsas) == 2
+    assert lsas[0].area == "0.0.0.1"
+    assert lsas[1].area == "n/a"

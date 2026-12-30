@@ -64,7 +64,13 @@ class LokiExporter:
             dt = datetime.fromisoformat(iso_ts.replace("Z", "+00:00"))
         except ValueError:
             dt = datetime.now(UTC)
-        return str(int(dt.timestamp() * 1_000_000_000))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        delta = dt.astimezone(UTC) - datetime(1970, 1, 1, tzinfo=UTC)
+        return str(
+            (delta.days * 86_400 + delta.seconds) * 1_000_000_000
+            + delta.microseconds * 1_000
+        )
 
     def build_payload(self, events: Sequence[TopologyEvent]) -> dict[str, Any]:
         """Build Loki HTTP push JSON ``{"streams": [...]}`` compatible with ospfwatcher dashboards."""

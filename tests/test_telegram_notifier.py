@@ -392,3 +392,61 @@ def test_telegram_logs_redact_bot_token_and_proxy_credentials(
 
     assert "SECRET_BOT_TOKEN_XYZ" not in caplog.text
     assert "SuperSecretPass" not in caplog.text
+
+
+def test_send_image_false_sends_text_instead_of_uploading_png_as_document(
+    tmp_path: Path,
+) -> None:
+    png = tmp_path / "topo.png"
+    png.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+    txt = tmp_path / "notes.txt"
+    txt.write_text("hello", encoding="utf-8")
+
+    cfg = TelegramConfig(
+        enabled=True,
+        bot_token="123:ABC",
+        chat_id="456",
+        send_image=False,
+        cooldown_seconds=0,
+    )
+    notifier = TelegramNotifier(cfg)
+    endpoints: list[str] = []
+
+    def _fake_req(endpoint: str, data=None, headers=None, timeout=10):
+        endpoints.append(endpoint)
+        return {"ok": True}
+
+    with patch.object(notifier, "_http_request", side_effect=_fake_req):
+        assert (
+            notifier.send_alert(
+                "Topo", "msg", level="critical", attachment_path=str(png)
+            )
+            is True
+        )
+        assert (
+            notifier.send_alert(
+                "Notes", "msg", level="critical", attachment_path=str(txt)
+            )
+            is True
+        )
+    assert endpoints == ["sendMessage", "sendDocument"]
+
+
+def test_empty_env_var_does_not_clobber_yaml_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TELEGRAM_PROXY_URL", "")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "")
+    monkeypatch.setenv("TELEGRAM_MIN_SEVERITY", "")
+    cfg = TelegramConfig.from_dict(
+        {
+            "enabled": True,
+            "bot_token": "123:YAML",
+            "chat_id": "999",
+            "proxy": "http://proxy:8080",
+            "min_severity": "critical",
+        }
+    )
+    assert cfg.bot_token == "123:YAML"
+    assert cfg.proxy == "http://proxy:8080"
+    assert cfg.min_severity == "critical"

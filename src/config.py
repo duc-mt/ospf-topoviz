@@ -24,7 +24,7 @@ from typing import Any
 
 import yaml
 
-from src import TrackerError
+from src import TrackerError, parse_bool
 
 logger = logging.getLogger("ospf_tracker")
 
@@ -230,7 +230,7 @@ class SeedsOptions:
                 timeout_per_device=int(
                     section.get("timeout_per_device", cls.timeout_per_device)
                 ),
-                require_all=bool(section.get("require_all", cls.require_all)),
+                require_all=parse_bool(section.get("require_all"), cls.require_all),
             )
         except (TypeError, ValueError) as exc:
             raise ConfigError(
