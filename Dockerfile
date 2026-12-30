@@ -58,8 +58,7 @@ ENV PATH="/opt/venv/bin:${PATH}" \
     PYTHONDONTWRITEBYTECODE=1 \
     TZ=UTC \
     HOME=/home/appuser \
-    OSPF_MONITOR_HOST=0.0.0.0 \
-    OSPF_MONITOR_PORT=8080
+    OSPF_MONITOR_DEFAULT_HOST=0.0.0.0
 
 WORKDIR /app
 COPY --from=builder /opt/venv /opt/venv
@@ -74,10 +73,10 @@ USER appuser
 
 EXPOSE 8080
 
-# /api/status answers 200 whenever the server is up, even before the first poll. The port comes from the
-# environment; if you set server.port in settings.yaml instead, set OSPF_MONITOR_PORT to the same value.
+# /api/status answers 200 whenever the server is up, even before the first poll. Read the effective port
+# from ServerOptions (OSPF_MONITOR_PORT env var, then server.port in config/settings.yaml, then 8080).
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-    CMD python -c "import os, sys, urllib.request as u; sys.exit(0 if u.urlopen('http://127.0.0.1:%s/api/status' % os.environ.get('OSPF_MONITOR_PORT', '8080'), timeout=4).status == 200 else 1)"
+    CMD python -c "import sys, urllib.request as u; from src.config import ServerOptions, load_settings; p = ServerOptions.from_settings(load_settings('config/settings.yaml', required=False)).port; sys.exit(0 if u.urlopen(f'http://127.0.0.1:{p}/api/status', timeout=4).status == 200 else 1)"
 
 ENTRYPOINT ["python", "main.py"]
 CMD ["--serve"]

@@ -286,7 +286,10 @@ class ServerOptions:
             value = section.get(key)
             return default if value is None or value == "" else value
 
-        host = str(pick("host", cls.host)).strip()
+        default_host = (
+            os.environ.get("OSPF_MONITOR_DEFAULT_HOST", "").strip() or cls.host
+        )
+        host = str(pick("host", default_host)).strip()
         if not _HOST.match(host):
             raise ConfigError(
                 f"server.host {host!r} is not a valid host name or IP address"

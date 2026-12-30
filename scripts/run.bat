@@ -32,7 +32,22 @@ if not exist "%ROOT_DIR%.env" (
     )
 )
 
-REM 2. Check and bootstrap virtual environment if missing
+REM 2. Load environment variables from .env if present
+if exist "%ROOT_DIR%.env" (
+    for /f "usebackq eol=# tokens=1,* delims==" %%A in ("%ROOT_DIR%.env") do (
+        set "ENV_KEY=%%A"
+        set "ENV_VAL=%%B"
+        if not "!ENV_KEY!"=="" (
+            if defined ENV_VAL (
+                if "!ENV_VAL:~0,1!"=="\"" if "!ENV_VAL:~-1!"=="\"" set "ENV_VAL=!ENV_VAL:~1,-1!"
+                if "!ENV_VAL:~0,1!"=="'" if "!ENV_VAL:~-1!"=="'" set "ENV_VAL=!ENV_VAL:~1,-1!"
+            )
+            set "!ENV_KEY!=!ENV_VAL!"
+        )
+    )
+)
+
+REM 3. Check and bootstrap virtual environment if missing
 if not exist "%VENV_PYTHON%" (
     echo Virtual environment not found in .venv. Initializing...
 
@@ -48,14 +63,15 @@ if not exist "%VENV_PYTHON%" (
         exit /b 1
     )
 
-    if exist "%ROOT_DIR%requirements.lock" (
-        echo Installing locked dependencies...
-        "%VENV_DIR%\Scripts\pip.exe" install --quiet -r "%ROOT_DIR%requirements.lock"
-    ) else if exist "%ROOT_DIR%requirements.txt" (
+    if exist "%ROOT_DIR%requirements.txt" (
         echo Installing dependencies from requirements.txt...
-        "%VENV_DIR%\Scripts\pip.exe" install --quiet -r "%ROOT_DIR%requirements.txt"
+        "%VENV_PYTHON%" -m pip install --quiet -r "%ROOT_DIR%requirements.txt"
+        if !ERRORLEVEL! neq 0 (
+            echo Error: Failed to install dependencies from requirements.txt.
+            exit /b !ERRORLEVEL!
+        )
     )
 )
 
-REM 3. Execute main.py with virtual environment python forwarding all arguments
+REM 4. Execute main.py with virtual environment python forwarding all arguments
 "%VENV_PYTHON%" "%ROOT_DIR%main.py" %*

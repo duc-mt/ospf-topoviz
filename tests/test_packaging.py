@@ -401,3 +401,86 @@ def test_string_false_booleans_in_options_parse_as_false(raw_false: str) -> None
     assert vis_opts.show_interfaces is False
     assert vis_opts.cost_weighted_lines is False
     assert vis_opts.area_clusters is False
+
+
+def test_run_bat_loads_env_checks_pip_error_and_avoids_linux_lockfile() -> None:
+    text = (ROOT / "scripts" / "run.bat").read_text(encoding="utf-8")
+    assert "for /f" in text.lower()
+    assert ".env" in text
+    assert "requirements.lock" not in text
+    assert "requirements.txt" in text
+    pip_idx = text.find("pip")
+    assert pip_idx != -1
+    assert "ERRORLEVEL" in text[pip_idx:]
+
+
+def test_run_sh_supports_windows_scripts_python_exe_on_git_bash(tmp_path) -> None:
+    import shutil
+    import subprocess
+
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "config").mkdir()
+    (tmp_path / ".venv" / "Scripts").mkdir(parents=True)
+    shutil.copy2(ROOT / "scripts" / "run.sh", tmp_path / "scripts" / "run.sh")
+    shutil.copy2(
+        ROOT / "config" / "settings.yaml.example",
+        tmp_path / "config" / "settings.yaml.example",
+    )
+    shutil.copy2(ROOT / ".env.example", tmp_path / ".env.example")
+    marker = tmp_path / "ran_win_python"
+    stub_py = tmp_path / ".venv" / "Scripts" / "python.exe"
+    stub_py.write_text(f"#!/bin/sh\ntouch '{marker}'\nexit 0\n", encoding="utf-8")
+    stub_py.chmod(0o755)
+
+    res = subprocess.run(
+        ["sh", str(tmp_path / "scripts" / "run.sh")],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    assert marker.exists()
+
+
+def test_dockerfile_does_not_override_settings_yaml_host_or_port(monkeypatch) -> None:
+    from src.config import ServerOptions
+
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert "OSPF_MONITOR_HOST=" not in dockerfile
+    assert "OSPF_MONITOR_PORT=" not in dockerfile
+    assert "OSPF_MONITOR_DEFAULT_HOST=0.0.0.0" in dockerfile
+
+    for key in (
+        "OSPF_MONITOR_HOST",
+        "OSPF_MONITOR_PORT",
+        "OSPF_MONITOR_POLL_INTERVAL",
+        "OSPF_MONITOR_POLL_COOLDOWN",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("OSPF_MONITOR_DEFAULT_HOST", "0.0.0.0")
+    opts_cfg = ServerOptions.from_settings(
+        {"server": {"host": "127.0.0.1", "port": 9090}}
+    )
+    assert (opts_cfg.host, opts_cfg.port) == ("127.0.0.1", 9090)
+    opts_default = ServerOptions.from_settings({})
+    assert (opts_default.host, opts_default.port) == ("0.0.0.0", 8080)
+
+
+def test_ci_release_does_not_mark_main_branch_builds_as_latest_release() -> None:
+    ci_text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    release_section = ci_text.split("  release:\n", 1)[1]
+    assert 'make_latest: "true"' not in release_section
+    assert "${{ steps.release_info.outputs.make_latest }}" in release_section
+    assert "make_latest=false" in release_section
+    assert "prerelease=true" in release_section
+    assert "${{ github.ref }}" not in release_section
+    assert "$GITHUB_REF" in release_section
+
+
+def test_requirements_lock_targets_supported_python_311_or_312() -> None:
+    header = "\n".join(
+        (ROOT / "requirements.lock").read_text(encoding="utf-8").splitlines()[:10]
+    )
+    assert "Python 3.14" not in header
+    assert "3.11" in header or "3.12" in header
