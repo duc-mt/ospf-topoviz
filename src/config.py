@@ -187,6 +187,7 @@ _SHARED_KEYS = (
     "auth_timeout",
     "banner_timeout",
     "read_timeout",
+    "keepalive",
     "commands",
 )
 _TIMEOUT_KEYS = ("conn_timeout", "auth_timeout", "banner_timeout")

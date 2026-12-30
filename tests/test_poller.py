@@ -272,3 +272,110 @@ def test_suspect_run_appends_changelog_with_suspect_status(tmp_path):
     entries = [json.loads(line) for line in lines]
     statuses = [e["status"] for e in entries]
     assert "suspect" in statuses
+
+
+def test_device_poller_catches_enable_value_error_and_passes_keepalive(monkeypatch):
+    import pytest
+
+    from src.poller import DevicePoller, PollerAuthError
+
+    captured_kwargs = []
+
+    class FakeConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def check_enable_mode(self):
+            return False
+
+        def enable(self):
+            raise ValueError("Failed to enter enable mode")
+
+    def fake_connect(**kwargs):
+        captured_kwargs.append(kwargs)
+        return FakeConn()
+
+    monkeypatch.setattr("src.poller.ConnectHandler", fake_connect)
+
+    poller = DevicePoller(
+        settings={
+            "device": {
+                "host": "10.0.0.1",
+                "username": "u",
+                "password": "p",
+                "secret": "s",
+                "device_type": "cisco_ios",
+            }
+        }
+    )
+    with pytest.raises(PollerAuthError):
+        poller.poll()
+    assert captured_kwargs[0]["keepalive"] == 30
+
+    poller_custom = DevicePoller(
+        settings={
+            "device": {
+                "host": "10.0.0.1",
+                "username": "u",
+                "password": "p",
+                "secret": "s",
+                "device_type": "cisco_ios",
+                "keepalive": 15,
+            }
+        }
+    )
+    with pytest.raises(PollerAuthError):
+        poller_custom.poll()
+    assert captured_kwargs[1]["keepalive"] == 15
+
+
+def test_poll_merge_times_out_hung_seed_without_blocking_other_seeds():
+    import threading
+    import time
+
+    from src.poller import MultiDevicePoller, RawLSDB
+
+    release = threading.Event()
+
+    class FastPoller:
+        host = "10.0.0.1"
+        name = "fast"
+        device_type = "cisco_ios"
+        priority = 1
+        tags = ()
+
+        def poll(self):
+            return RawLSDB(
+                router="r", network="n", source="fast", collected_at="2026-12-30"
+            )
+
+    class HungPoller:
+        host = "10.0.0.2"
+        name = "hung"
+        device_type = "cisco_ios"
+        priority = 2
+        tags = ()
+
+        def poll(self):
+            release.wait(timeout=5.0)
+            return RawLSDB(
+                router="r", network="n", source="hung", collected_at="2026-12-30"
+            )
+
+    try:
+        multi = MultiDevicePoller(
+            [FastPoller(), HungPoller()], mode="merge", seed_timeout=0.2
+        )
+        t0 = time.monotonic()
+        result = multi.poll()
+        elapsed = time.monotonic() - t0
+    finally:
+        release.set()
+
+    assert elapsed < 1.0, f"merge poll took {elapsed:.2f}s"
+    by_host = {s.host: s for s in result.seeds}
+    assert by_host["10.0.0.1"].status == "SUCCEEDED"
+    assert by_host["10.0.0.2"].status == "TIMEOUT"

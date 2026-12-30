@@ -339,6 +339,9 @@ class IngestCoordinator:
         stale_age: int = DEFAULT_STALE_AGE,
         maxage_age: int = DEFAULT_MAXAGE_IGNORE_AGE,
         on_render: Callable[[Any, Any], Any] | None = None,
+        lock_timeout: float = 5.0,
+        retry_delay: float = 1.0,
+        max_busy_retries: int = 30,
     ) -> None:
         self.data_dir = data_dir
         self.engine = engine
@@ -350,10 +353,14 @@ class IngestCoordinator:
         self.stale_age = stale_age
         self.maxage_age = maxage_age
         self.on_render = on_render
+        self.lock_timeout = max(0.0, float(lock_timeout))
+        self.retry_delay = max(0.01, float(retry_delay))
+        self.max_busy_retries = max(0, int(max_busy_retries))
 
         self._lock = threading.Lock()
         self._pending: tuple[Lsdb, list[SourceDetail], dict[str, Any]] | None = None
         self._timer: threading.Timer | None = None
+        self._busy_retries = 0
         self._idle = threading.Event()
         self._idle.set()
 
@@ -402,6 +409,7 @@ class IngestCoordinator:
 
         with self._lock:
             self._pending = (lsdb, det_list, meta_dict)
+            self._busy_retries = 0
             self._idle.clear()
             if self._timer is not None:
                 self._timer.cancel()
@@ -424,6 +432,24 @@ class IngestCoordinator:
             if item is not None:
                 lsdb, details, meta = item
                 self._execute(lsdb, details, meta)
+                with self._lock:
+                    self._busy_retries = 0
+        except PollBusyError:
+            with self._lock:
+                self._busy_retries += 1
+                if item is not None and self._busy_retries <= self.max_busy_retries:
+                    if self._pending is None:
+                        self._pending = item
+                    if self._timer is None:
+                        timer = threading.Timer(self.retry_delay, self._flush_debounced)
+                        timer.daemon = True
+                        self._timer = timer
+                        timer.start()
+                    return
+                logger.warning(
+                    "Dropping debounced LSDB ingest after %d busy lock retries",
+                    self._busy_retries,
+                )
         except Exception:
             logger.exception("Debounced LSDB ingest failed")
         finally:
@@ -435,7 +461,7 @@ class IngestCoordinator:
         self, lsdb: Lsdb, details: list[SourceDetail], meta: dict[str, Any]
     ) -> tuple[str | None, int]:
         lock = PollLock(self.data_dir / ".poll.lock")
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + self.lock_timeout
         while not lock.acquire():
             if time.monotonic() >= deadline:
                 raise PollBusyError("Another poll holds the lock during ingest")

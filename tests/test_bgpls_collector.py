@@ -394,3 +394,124 @@ def test_bgpls_enforces_peer_ip_and_open_asn_allowlist() -> None:
     finally:
         collector2.stop()
     assert emitted == []
+
+
+def test_bgpls_stop_closes_peer_sockets_and_joins_peer_threads() -> None:
+    import time
+
+    cfg = BgplsConfig(
+        enabled=True,
+        listen_address="127.0.0.1",
+        listen_port=0,
+        local_as=65001,
+        router_id="192.0.2.100",
+        settle_seconds=0.05,
+        hold_time=30,
+    )
+    collector = BgpLsCollector(cfg)
+    collector.start()
+    try:
+        sock = socket.create_connection(
+            ("127.0.0.1", collector.server_port), timeout=3.0
+        )
+        sock.sendall(encode_bgp_open(asn=65002, hold_time=30, router_id="10.0.0.1"))
+        hdr = sock.recv(19)
+        assert len(hdr) == 19 and hdr[18] == 1
+        time.sleep(0.05)
+        collector.stop()
+        assert collector._peer_threads == set()
+        alive = [
+            t
+            for t in threading.enumerate()
+            if t.name.startswith("bgpls-127.0.0.1:") and t.is_alive()
+        ]
+        assert alive == []
+    finally:
+        import contextlib
+
+        with contextlib.suppress(OSError):
+            sock.close()
+        collector.stop()
+
+
+def test_bgpls_rejects_truncated_path_attributes_without_mutating_state() -> None:
+    import pytest
+
+    from src.realtime.bgpls_collector import _parse_path_attributes
+
+    # Valid MP_REACH_NLRI followed by a truncated BGP-LS attr claiming length 10 with only 2 bytes left
+    node_desc = _tlv(514, socket.inet_aton("0.0.0.0")) + _tlv(
+        515, socket.inet_aton("10.0.0.55")
+    )
+    node_body = struct.pack(">BQ", 3, 0) + _tlv(256, node_desc)
+    node_nlri = struct.pack(">HH", 1, len(node_body)) + node_body
+    mp_reach_val = (
+        struct.pack(">HBB4sB", 16388, 71, 4, socket.inet_aton("192.0.2.1"), 0)
+        + node_nlri
+    )
+    mp_reach_attr = struct.pack(">BBH", 0x90, 14, len(mp_reach_val)) + mp_reach_val
+    truncated_attr = struct.pack(">BBB", 0xC0, 29, 10) + b"\x00\x01"
+    bad_attrs = mp_reach_attr + truncated_attr
+
+    with pytest.raises(ValueError):
+        _parse_path_attributes(bad_attrs)
+
+    with pytest.raises(ValueError):
+        _parse_path_attributes(mp_reach_attr + b"\xc0")
+
+    collector = BgpLsCollector(BgplsConfig(settle_seconds=0.0))
+    payload = struct.pack(">HH", 0, len(bad_attrs)) + bad_attrs
+    collector._process_update(payload, peer="test")
+    assert collector.state.to_lsdb().router_lsas == []
+
+
+def test_bgpls_sends_periodic_keepalives_at_hold_time_interval() -> None:
+    cfg = BgplsConfig(
+        enabled=True,
+        listen_address="127.0.0.1",
+        listen_port=0,
+        local_as=65001,
+        router_id="192.0.2.100",
+        settle_seconds=0.05,
+        hold_time=1,
+    )
+    collector = BgpLsCollector(cfg)
+    collector.start()
+    try:
+        with socket.create_connection(
+            ("127.0.0.1", collector.server_port), timeout=3.0
+        ) as sock:
+            sock.settimeout(1.5)
+            sock.sendall(encode_bgp_open(asn=65002, hold_time=1, router_id="10.0.0.1"))
+
+            def read_msg() -> int:
+                hdr = b""
+                while len(hdr) < 19:
+                    chunk = sock.recv(19 - len(hdr))
+                    if not chunk:
+                        raise EOFError("socket closed")
+                    hdr += chunk
+                msg_len = struct.unpack(">H", hdr[16:18])[0]
+                rest = msg_len - 19
+                while rest > 0:
+                    chunk = sock.recv(rest)
+                    if not chunk:
+                        raise EOFError("socket closed")
+                    rest -= len(chunk)
+                return hdr[18]
+
+            assert read_msg() == 1  # OPEN
+            assert read_msg() == 4  # initial KEEPALIVE
+            assert read_msg() == 4  # periodic KEEPALIVE without sending anything
+    finally:
+        collector.stop()
+
+
+def test_render_bgpls_junos_uses_external_type_for_ebgp_and_internal_for_ibgp() -> None:
+    ebgp = render_bgpls_router_configs(local_as=65001, peer_as=65002)
+    assert "type external" in ebgp
+    assert "type internal" not in ebgp
+
+    ibgp = render_bgpls_router_configs(local_as=65001, peer_as=65001)
+    assert "type internal" in ibgp
+    assert "type external" not in ibgp
