@@ -300,6 +300,29 @@ test('a 200-router network: the full what-if analysis stays under 10 ms', () => 
   assert.ok(cold < 50, 'cold ' + cold + ' ms');
   assert.ok(median < 10 && p95 < 10, 'median ' + median + ' ms, p95 ' + p95 + ' ms');
 });
+test('M7: simBlast with 25 ABRs on 200 routers uses multi-source Dijkstra under 15 ms', () => {
+  const nodes = [], links = [], N = 200, anchors = [];
+  for (let i = 0; i < N; i++) {
+    const isAbr = i < 25;
+    nodes.push({ id: 'r' + i, kind: 'router', title: 'r' + i, abr: isAbr });
+    if (isAbr) anchors.push('r' + i);
+  }
+  const add = (a, b, m) => links.push({ id: a + '|' + b, a: a, b: b, kind: 'p2p', spf: { ab: m, ba: m } });
+  for (let i = 0; i < N; i++) add('r' + i, 'r' + ((i + 1) % N), 1 + (i % 7));
+  for (let i = 0; i < N; i += 4) add('r' + i, 'r' + ((i * 7 + 11) % N === i ? (i + 5) % N : (i * 7 + 11) % N), 4 + (i % 5));
+  const big = E.makeGraphModel({ nodes: nodes, links: links });
+  const s = state({ disabledLinks: new Set(['r50|r51']) });
+  const timed = () => { const t = process.hrtime.bigint(); const r = E.simBlast(big, s, anchors); return { ms: Number(process.hrtime.bigint() - t) / 1e6, r }; };
+  timed(); // warm up
+  const times = [];
+  let res = null;
+  for (let i = 0; i < 10; i++) { const x = timed(); times.push(x.ms); res = x.r; }
+  times.sort((a, b) => a - b);
+  const median = times[5];
+  console.log(`        simBlast on ${N} routers / ${anchors.length} ABRs: median ${median.toFixed(2)} ms`);
+  assert.strictEqual(res.active, true);
+  assert.ok(median < 15, 'simBlast median ' + median.toFixed(2) + ' ms');
+});
 
 // ---------------------------------------------------------------- the real page, if jsdom is around
 console.log('page (jsdom)');
@@ -473,6 +496,27 @@ if (!JSDOM) {
     // Parallel link R1-R3 with surviving SRLG 200 must stay UP (only R2-R4 has 1 line + 1 X group = 2 .sim-disabled nodes)
     assert.strictEqual(doc2.querySelectorAll('.sim-disabled').length, 2, 'only R2-R4 should be sim-disabled');
     assert.strictEqual(X2.sim.active, true);
+  });
+  test('M7: mouseover across children of the same node does not rebuild #labels and sim-overridden uses SVG <title>', () => {
+    api.reset();
+    $('b-sim').click();
+    assert.strictEqual(api.setCost(linkId(1, 2), 'ab', 40), true);
+    const pill = d.querySelector('.sim-overridden');
+    assert.ok(pill, 'expected .sim-overridden pill');
+    assert.strictEqual(pill.getAttribute('title'), null, 'pill must not use title attribute');
+    const titleEl = pill.querySelector('title');
+    assert.ok(titleEl && titleEl.textContent.includes('Cost changed'), 'expected child <title> element on pill');
+    $('sim-exit').click();
+
+    const gNode = d.querySelector(`[data-node="${R(1)}"]`);
+    const rect = gNode.querySelector('rect');
+    const text = gNode.querySelector('text');
+    assert.ok(rect && text, 'expected rect and text inside node group');
+    rect.dispatchEvent(new w.MouseEvent('mouseover', { bubbles: true, cancelable: true, clientX: 100, clientY: 100 }));
+    const firstLabel = $('labels').firstChild;
+    assert.ok(firstLabel, 'expected rendered label on hover');
+    text.dispatchEvent(new w.MouseEvent('mouseover', { bubbles: true, cancelable: true, clientX: 102, clientY: 102 }));
+    assert.strictEqual($('labels').firstChild, firstLabel, 'mouseover on child of same node rebuilt #labels');
   });
   test('no script errors at any point', () => assert.deepStrictEqual(errors, []));
   function simCount() { const s = X.sim; return s.disabledLinks.size + s.disabledNodes.size + s.costOverrides.size + s.drainedNodes.size; }

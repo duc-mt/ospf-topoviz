@@ -581,6 +581,32 @@ function computeShortestPaths(sourceId, model, mods) {
   return res;
 }
 
+// Multi-source Dijkstra from all valid anchor nodes simultaneously.
+function computeMultiSourceShortestPaths(sourceIds, model, mods) {
+  mods = simMods(mods);
+  var dist = {}, preds = {};
+  Object.keys(model.nodes).forEach(function (id) { dist[id] = Infinity; preds[id] = []; });
+  var res = { sources: sourceIds, dist: dist, preds: preds, model: model };
+  var heap = simHeap(), seq = 0;
+  sourceIds.forEach(function (sourceId) {
+    if (!model.nodes[sourceId] || mods.disabledNodes.has(sourceId) || dist[sourceId] === 0) return;
+    dist[sourceId] = 0; heap.push(0, seq++, sourceId);
+  });
+  while (heap.size()) {
+    var top = heap.pop(), d = top[0], u = top[2];
+    if (d > dist[u]) continue;
+    var list = model.out[u];
+    for (var i = 0; i < list.length; i++) {
+      var e = model.edges[list[i]], c = simEdgeCost(e, mods);
+      if (c === null) continue;
+      var nd = d + c, v = e.to;
+      if (nd < dist[v]) { dist[v] = nd; preds[v] = [e.id]; heap.push(nd, seq++, v); }
+      else if (nd === dist[v] && preds[v].indexOf(e.id) < 0) preds[v].push(e.id);
+    }
+  }
+  return res;
+}
+
 function simCountPaths(res, id) {
   if (id === res.source) return 1;
   if (res.count[id] !== undefined) return res.count[id];
@@ -743,15 +769,12 @@ function simBlast(model, st, anchors) {
   var mods = simMods(st), out = { anchors: anchors, active: simChangeCount(mods) > 0, isolated: [], stranded: [], spof: [], rerouted: [], delta: {}, newLinks: [], lostLinks: [], state: {} };
   if (!out.active || !anchors.length) return out;
   function reach(m) {
-    var runs = anchors.map(function (a) { return computeShortestPaths(a, model, m); }), dist = {}, used = {};
-    Object.keys(model.nodes).forEach(function (id) { dist[id] = Infinity; runs.forEach(function (r) { if (r.dist[id] < dist[id]) dist[id] = r.dist[id]; }); });
-    runs.forEach(function (r) {
-      Object.keys(r.preds).forEach(function (id) {
-        if (!isFinite(r.dist[id]) || r.dist[id] !== dist[id]) return;                 // only the paths of the nearest core router
-        r.preds[id].forEach(function (ei) { used[r.model.edges[ei].link] = 1; });
-      });
+    var r = computeMultiSourceShortestPaths(anchors, model, m), used = {};
+    Object.keys(r.preds).forEach(function (id) {
+      if (!isFinite(r.dist[id])) return;
+      r.preds[id].forEach(function (ei) { used[r.model.edges[ei].link] = 1; });
     });
-    return { dist: dist, used: used };
+    return { dist: r.dist, used: used };
   }
   var before = reach(null), after = reach(mods);
   var depBefore = simCutDependents(model, simMods(null), anchors), depAfter = simCutDependents(model, mods, anchors);
@@ -776,6 +799,11 @@ function svg(tag, attrs, parent) {
   for (var k in attrs) if (attrs[k] !== undefined && attrs[k] !== null) e.setAttribute(k, attrs[k]);
   if (parent) parent.appendChild(e);
   return e;
+}
+function svgTitle(parent, text) {
+  var t = svg('title', {}, parent);
+  t.textContent = text;
+  return t;
 }
 function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]; }); }
 var canvas = $('canvas'), gAreas = $('areas'), gLinks = $('links'), gLabels = $('labels'), gNodes = $('nodes'), vp = $('vp');
@@ -939,13 +967,13 @@ function buildModel() {
     vl.push(l);
   });
   vl.forEach(function (l) { l.na = vis[l.a]; l.nb = vis[l.b]; });
-  model = { nodes: vn, links: vl, bundles: bundles, stubs: stubs };
+  var linkMap = {}; vl.forEach(function (l) { linkMap[l.id] = l; });
+  model = { nodes: vn, links: vl, nodeById: vis, linkById: linkMap, bundles: bundles, stubs: stubs };
   Object.keys(bundles).forEach(function (h) { placeBundle(h); });
   Object.keys(stubs).forEach(function (h) { placeStub(h); });
 }
 function placeBundle(h) {
-  var members = model.bundles[h], b = null;
-  model.nodes.forEach(function (n) { if (n.id === 'bundle:' + h) b = n; });
+  var members = model.bundles[h], b = model.nodeById['bundle:' + h];
   if (!b) return;
   var hub = pos[h], cx = 0, cy = 0;
   members.forEach(function (m) { cx += pos[m].x; cy += pos[m].y; });
@@ -955,8 +983,7 @@ function placeBundle(h) {
 }
 
 function placeStub(h) {
-  var members = model.stubs[h], b = null;
-  model.nodes.forEach(function (n) { if (n.id === 'stubs:' + h) b = n; });
+  var members = model.stubs[h], b = model.nodeById['stubs:' + h];
   if (!b) return;
   var hub = pos[h], cx = 0, cy = 0;
   members.forEach(function (m) { cx += pos[m].x; cy += pos[m].y; });
@@ -1073,17 +1100,29 @@ function textW(s, size) { return s.length * size * 0.58 + 12; }
 function placeLabels() {
   gLabels.textContent = '';
   var k = state.view.k, size = Math.max(9, Math.min(18, 12.5 / k)), pad = 3 / k;
-  var taken = [];
-  model.nodes.forEach(function (n) { var p = pos[n.id]; taken.push({ x0: p.x - n.w / 2, y0: p.y - n.h / 2, x1: p.x + n.w / 2, y1: p.y + n.h / 2 }); });
+  var CELL = 120, grid = Object.create(null);
+  function addRect(r) {
+    var gx0 = Math.floor(r.x0 / CELL), gx1 = Math.floor(r.x1 / CELL), gy0 = Math.floor(r.y0 / CELL), gy1 = Math.floor(r.y1 / CELL);
+    for (var gx = gx0; gx <= gx1; gx++) for (var gy = gy0; gy <= gy1; gy++) {
+      var key = gx + ',' + gy;
+      (grid[key] || (grid[key] = [])).push(r);
+    }
+  }
+  model.nodes.forEach(function (n) { var p = pos[n.id]; if (p) addRect({ x0: p.x - n.w / 2, y0: p.y - n.h / 2, x1: p.x + n.w / 2, y1: p.y + n.h / 2 }); });
   function free(r) {
-    for (var i = 0; i < taken.length; i++) { var t = taken[i]; if (r.x0 < t.x1 && r.x1 > t.x0 && r.y0 < t.y1 && r.y1 > t.y0) return false; }
+    var gx0 = Math.floor(r.x0 / CELL), gx1 = Math.floor(r.x1 / CELL), gy0 = Math.floor(r.y0 / CELL), gy1 = Math.floor(r.y1 / CELL);
+    for (var gx = gx0; gx <= gx1; gx++) for (var gy = gy0; gy <= gy1; gy++) {
+      var bucket = grid[gx + ',' + gy];
+      if (!bucket) continue;
+      for (var i = 0; i < bucket.length; i++) { var t = bucket[i]; if (r.x0 < t.x1 && r.x1 > t.x0 && r.y0 < t.y1 && r.y1 > t.y0) return false; }
+    }
     return true;
   }
   function label(x, y, ang, text, color, force) {
     var w = textW(text, size), h = size + 7;
     var r = { x0: x - w / 2 - pad, y0: y - h / 2 - pad, x1: x + w / 2 + pad, y1: y + h / 2 + pad };
     if (!force && !free(r)) return false;
-    taken.push(r);
+    addRect(r);
     var deg = ang * 180 / Math.PI; if (deg > 90 || deg < -90) deg += 180;
     var g = svg('g', { transform: 'translate(' + x + ',' + y + ') rotate(' + deg + ')', 'pointer-events': 'none' }, gLabels);
     svg('rect', { x: -w / 2, y: -h / 2, width: w, height: h, rx: h / 2, fill: C.pillBg, 'fill-opacity': C.pillOpacity, stroke: color, 'stroke-width': 1 / k * .9 }, g);
@@ -1208,11 +1247,15 @@ function zoomAt(factor, cx, cy) {
 }
 function bounds(ids) {
   var x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-  (ids || model.nodes.map(function (n) { return n.id; })).forEach(function (id) {
-    var n = model.nodes.filter(function (m) { return m.id === id; })[0] || nodes[id], p = pos[id];
+  function include(n, p) {
     if (!n || !p) return;
     x0 = Math.min(x0, p.x - n.w / 2); x1 = Math.max(x1, p.x + n.w / 2); y0 = Math.min(y0, p.y - n.h / 2); y1 = Math.max(y1, p.y + n.h / 2);
-  });
+  }
+  if (ids) {
+    ids.forEach(function (id) { include((model.nodeById && model.nodeById[id]) || nodes[id], pos[id]); });
+  } else {
+    model.nodes.forEach(function (n) { include(n, pos[n.id]); });
+  }
   if (!ids && state.show.areas) SCENE.areas.forEach(function (a) { if (state.hiddenAreas[a.id]) return; x0 = Math.min(x0, a.x); y0 = Math.min(y0, a.y); x1 = Math.max(x1, a.x + a.w); y1 = Math.max(y1, a.y + a.h); });
   return x0 === Infinity ? { x0: 0, y0: 0, x1: 100, y1: 100 } : { x0: x0, y0: y0, x1: x1, y1: y1 };
 }
@@ -1417,7 +1460,7 @@ window.addEventListener('mousemove', function (ev) {
   drag.movers.forEach(function (m, i) { pos[m] = { x: drag.orig[i].x + mx, y: drag.orig[i].y + my }; moveNode(m); });
   var h = isGroupId(drag.id) ? drag.id : null;
   if (h) { pos[drag.id] = { x: drag.orig[0].x + mx, y: drag.orig[0].y + my }; }
-  if (isGroupId(drag.id)) { var bn = model.nodes.filter(function (n) { return n.id === drag.id; })[0]; if (bn) { var cx = 0, cy = 0; drag.movers.forEach(function (m) { cx += pos[m].x; cy += pos[m].y; }); pos[drag.id] = { x: cx / drag.movers.length, y: cy / drag.movers.length }; } }
+  if (isGroupId(drag.id)) { var bn = model.nodeById[drag.id]; if (bn) { var cx = 0, cy = 0; drag.movers.forEach(function (m) { cx += pos[m].x; cy += pos[m].y; }); pos[drag.id] = { x: cx / drag.movers.length, y: cy / drag.movers.length }; } }
   moveNode(drag.id);
   model.links.forEach(function (l) { if (l.a === drag.id || l.b === drag.id || drag.movers.indexOf(l.a) >= 0 || drag.movers.indexOf(l.b) >= 0) moveLink(l); });
   if (sim.active) drawSimFx();
@@ -1445,10 +1488,15 @@ canvas.addEventListener('mouseover', function (ev) {
   if (drag) return;
   var nodeEl = ev.target.closest && ev.target.closest('[data-node]'), linkEl = ev.target.closest && ev.target.closest('[data-link]');
   if (nodeEl) {
-    var id = nodeEl.getAttribute('data-node'), n = model.nodes.filter(function (m) { return m.id === id; })[0] || nodes[id];
+    var id = nodeEl.getAttribute('data-node');
+    if (state.hover && state.hover.type === 'node' && state.hover.id === id) return;
+    var n = model.nodeById[id] || nodes[id];
+    if (!n) return;
     state.hover = { type: 'node', id: id }; applyDim(); showTip(nodeTip(n), ev); placeLabels();
   } else if (linkEl) {
-    var lid = linkEl.getAttribute('data-link'), l = model.links.filter(function (m) { return m.id === lid; })[0];
+    var lid = linkEl.getAttribute('data-link');
+    if (state.hover && state.hover.type === 'link' && state.hover.id === lid) return;
+    var l = model.linkById[lid];
     if (!l) return;
     state.hover = { type: 'link', id: lid }; applyDim(); showTip(linkTip(l), ev); placeLabels();
   }
@@ -1563,8 +1611,15 @@ function showSelection() {
   var box = $('sel');
   if (!state.sel) { hideInspector(); return; }
   var s = state.sel, title, sub;
-  if (s.type === 'node') { var n = nodes[s.id]; title = n.title; sub = n.kind === 'router' ? 'Router' : 'Network'; }
-  else { var l = links[s.id]; title = nodeLabel(l.a) + ' \u2194 ' + nodeLabel(l.b); sub = 'Link'; }
+  if (s.type === 'node') {
+    var n = nodes[s.id];
+    if (!n) { state.sel = null; hideInspector(); return; }
+    title = n.title; sub = n.kind === 'router' ? 'Router' : 'Network';
+  } else {
+    var l = links[s.id];
+    if (!l) { state.sel = null; hideInspector(); return; }
+    title = nodeLabel(l.a) + ' \u2194 ' + nodeLabel(l.b); sub = 'Link';
+  }
   if (insp.kind !== s.type) { insp.tab = 'ov'; insp.filter = ''; }
   insp.kind = s.type;
   $('insp-empty').classList.add('hidden');
@@ -1606,7 +1661,7 @@ function markResult(i) {
   Array.prototype.forEach.call($('search-results').children, function (b, j) { b.classList.toggle('cur', j === i); });
 }
 function showResults(hits) {
-  var box = $('search-results'); box.textContent = ''; resultIds = hits.slice(0, 8); resultCur = -1;
+  var box = $('search-results'); box.textContent = ''; resultIds = hits.filter(function (id) { return !!nodes[id]; }).slice(0, 8); resultCur = -1;
   if (!resultIds.length || !$('q').value.trim()) { hideResults(); return; }
   resultIds.forEach(function (id) {
     var n = nodes[id], b = document.createElement('button'); b.type = 'button'; b.setAttribute('role', 'option');
@@ -1620,6 +1675,7 @@ function showResults(hits) {
   box.classList.remove('hidden');
 }
 function goTo(id) {         // glide to a device and select it
+  if (!nodes[id]) { hideResults(); return; }
   hideResults(); $('q').value = ''; $('q').blur(); runSearch('');
   focusOn('Found ' + nodeLabel(id), [id], []); state.focus = null; select({ type: 'node', id: id });
 }
@@ -1684,20 +1740,51 @@ function cliRunbook(vendor, ctx) {
 // ------------------------------------------------------------------ documentation spec (pure: no DOM, no page state)
 /* SPEC:BEGIN - tests/js/test_explorer_docs.js runs exactly this block, so keep it free of page globals */
 function mdCell(v) { return String(v == null || v === '' ? '\u2014' : v).replace(/\|/g, '\\|').replace(/\s*[\r\n]+\s*/g, ' '); }
-function specIsBridge(scene, link) {            // true when this link is the only way between its two sides
-  if ((link.parallel || 1) > 1) return false;
-  var adj = {};
-  scene.links.forEach(function (l) {
-    if (l === link || l.status === 'removed' || l.oneWay) return;
-    (adj[l.a] = adj[l.a] || []).push(l.b); (adj[l.b] = adj[l.b] || []).push(l.a);
+function specBridges(linkList) {               // O(N+E) iterative Tarjan bridge finder
+  var adj = {}, key = 0, bridges = new Set();
+  linkList.forEach(function (l) {
+    if (!l || l.oneWay || l.a === l.b) return;
+    if (!adj[l.a]) adj[l.a] = [];
+    if (!adj[l.b]) adj[l.b] = [];
+    if ((l.parallel || 1) > 1) {
+      for (var p = 0; p < 2; p++) { var pk = ++key; adj[l.a].push({ to: l.b, key: pk, link: null }); adj[l.b].push({ to: l.a, key: pk, link: null }); }
+    } else {
+      var k = ++key; adj[l.a].push({ to: l.b, key: k, link: l }); adj[l.b].push({ to: l.a, key: k, link: l });
+    }
   });
-  var seen = {}, queue = [link.a];
-  seen[link.a] = 1;
-  for (var i = 0; i < queue.length; i++) {
-    if (queue[i] === link.b) return false;
-    (adj[queue[i]] || []).forEach(function (n) { if (!seen[n]) { seen[n] = 1; queue.push(n); } });
-  }
-  return true;
+  var disc = {}, low = {}, timer = 0;
+  Object.keys(adj).forEach(function (root) {
+    if (disc[root] !== undefined) return;
+    disc[root] = low[root] = ++timer;
+    var stack = [{ u: root, i: 0, viaKey: 0, viaLink: null }];
+    while (stack.length) {
+      var f = stack[stack.length - 1], list = adj[f.u];
+      if (f.i < list.length) {
+        var ed = list[f.i++];
+        if (ed.key === f.viaKey) continue;
+        if (disc[ed.to] === undefined) {
+          disc[ed.to] = low[ed.to] = ++timer;
+          stack.push({ u: ed.to, i: 0, viaKey: ed.key, viaLink: ed.link });
+        } else if (disc[ed.to] < low[f.u]) {
+          low[f.u] = disc[ed.to];
+        }
+      } else {
+        stack.pop();
+        if (!stack.length) continue;
+        var parent = stack[stack.length - 1];
+        if (low[f.u] < low[parent.u]) low[parent.u] = low[f.u];
+        if (low[f.u] > disc[parent.u] && f.viaLink) bridges.add(f.viaLink);
+      }
+    }
+  });
+  return bridges;
+}
+function specIsBridge(scene, link, opts) {      // true when this link is the only way between its two sides
+  if (!link || link.oneWay || (link.parallel || 1) > 1) return false;
+  var time = opts && opts.time === 'previous' ? 'previous' : 'current';
+  var active = scene.links.filter(function (l) { return time === 'previous' ? l.status !== 'added' : l.status !== 'removed'; });
+  var b = specBridges(active);
+  return b.has(link) || (link.id != null && active.some(function (l) { return l.id === link.id && b.has(l); }));
 }
 // opts: {vendor: 'Cisco IOS' (shown for every router), time: 'current' | 'previous'}  ->  Markdown text
 function buildSpec(scene, opts) {
@@ -1707,6 +1794,7 @@ function buildSpec(scene, opts) {
   function shown(x) { return time === 'previous' ? x.status !== 'added' : x.status !== 'removed'; }
   var ns = scene.nodes.filter(shown);
   var ls = scene.links.filter(function (l) { return shown(l) && byId[l.a] && byId[l.b] && shown(byId[l.a]) && shown(byId[l.b]); });
+  var bridges = specBridges(ls);
   function cost(e) {
     if (!e) return '';
     if (e.old != null) return time === 'previous' ? String(e.old) : e.new + ' (was ' + e.old + ')';
@@ -1728,7 +1816,7 @@ function buildSpec(scene, opts) {
     '| Local device | Local interface | Remote device | Remote interface | Cost (local \u2192 remote) | Adjacency | Redundancy |', '| --- | --- | --- | --- | --- | --- | --- |');
   var rows = [];
   ls.forEach(function (l) {
-    var red = l.oneWay ? 'One-way (not advertised back)' : (l.parallel || 1) > 1 ? 'Bundle \u00d7' + l.parallel + ' (parallel links)' : specIsBridge(scene, l) ? 'Single path (SPOF)' : 'Redundant (alternate path exists)';
+    var red = l.oneWay ? 'One-way (not advertised back)' : (l.parallel || 1) > 1 ? 'Bundle \u00d7' + l.parallel + ' (parallel links)' : bridges.has(l) ? 'Single path (SPOF)' : 'Redundant (alternate path exists)';
     [[l.a, l.b], [l.b, l.a]].forEach(function (d) {
       var local = byId[d[0]], remote = byId[d[1]];
       if (!local || local.kind !== 'router') return;
@@ -2243,7 +2331,7 @@ function drawSimFx() {
     });
     if (parts.length) {
       var lab = simPill(gSimTop, mx, my, deg, parts.join('   '), C.simWarn, 'sim-overridden');
-      lab.setAttribute('title', 'Cost changed by the simulation');
+      svgTitle(lab, 'Cost changed by the simulation');
     }
   });
   // 4. nodes: isolated (red ring + badge), down (X), drained (amber tag), and the A / B ends
@@ -2415,6 +2503,7 @@ function loadScene(next) {
   state.sel = null; state.focus = null; state.matches = null; state.hover = null;
   state.hiddenAreas = {}; state.bundle.expanded = {}; state.stubs.expanded = {}; state.time = 'overlay';
   hideInspector(); closeSimPopover();
+  hideResults(); resultIds = []; if ($('q')) $('q').value = '';
   Object.assign(GM, makeGraphModel(SCENE)); simFillSelects();   // GM keeps its identity (the simulation and window.__explorer share it)
   resetPositions(true);
   buildHeader(); buildDiagnostics(); buildFindings(); buildLegend(); buildDiffBar();
@@ -2446,23 +2535,27 @@ function histSync() {
     (r.is_suspect ? ' \u00b7 SUSPECT (accepted by hand)' : '') + (last ? '' : ' \u00b7 past state \u2014 \u201cLatest\u201d returns');
   slider.setAttribute('aria-valuetext', label.textContent);
 }
-function histGo(i) {
+function histGo(i, onLoaded) {
   i = Math.max(0, Math.min(hist.runs.length - 1, i));
   var targetId = hist.runs[i].run_id, isLatest = i === hist.runs.length - 1;
   hist.index = i; histSync();
   var mine = ++hist.token;
   clearTimeout(hist.timer);
-  hist.timer = setTimeout(function () {   // scrubbing fires many events: only the one the hand stops on is loaded
-    if (isLatest && targetId === hist.liveRunId) { loadScene(LIVE_SCENE); return; }
+  hist.timer = null;
+  function runLoad() {
+    hist.timer = null;
+    if (isLatest && targetId === hist.liveRunId) { loadScene(LIVE_SCENE); if (onLoaded) onLoaded(); return; }
     histFetchScene(targetId)
       .then(function (scene) {
         if (isLatest && hist.runs.length && hist.runs[hist.runs.length - 1].run_id === targetId) {
           LIVE_SCENE = scene; hist.liveRunId = targetId;
         }
-        if (mine === hist.token) loadScene(scene);
+        if (mine === hist.token) { loadScene(scene); if (onLoaded) onLoaded(); }
       })
       .catch(function (err) { if (mine === hist.token) toast('Could not load that run: ' + err.message); });
-  }, 160);
+  }
+  if (onLoaded) runLoad();
+  else hist.timer = setTimeout(runLoad, 160);   // scrubbing fires many events: only the one the hand stops on is loaded
 }
 /* MON-ENGINE:BEGIN - tests/js/test_monitoring.js exercises these pure helpers */
 function monBuildHistogramBars(series, width, height) {
@@ -2513,16 +2606,19 @@ function monRenderHistogram() {
   var w = el.clientWidth || 640, h = 56, bars = monBuildHistogramBars(mon.series, w, h);
   bars.forEach(function (b) {
     var y = h - 4;
-    if (b.downH) { y -= b.downH; var r1 = svg('rect', { x: b.x, y: y, width: b.w, height: b.downH, fill: C.removed }, el); r1.setAttribute('title', b.ts + ': ' + b.total + ' events'); }
-    if (b.chgH) { y -= b.chgH; var r2 = svg('rect', { x: b.x, y: y, width: b.w, height: b.chgH, fill: C.changed }, el); r2.setAttribute('title', b.ts + ': ' + b.total + ' events'); }
-    if (b.upH) { y -= b.upH; var r3 = svg('rect', { x: b.x, y: y, width: b.w, height: b.upH, fill: C.added }, el); r3.setAttribute('title', b.ts + ': ' + b.total + ' events'); }
+    if (b.downH) { y -= b.downH; var r1 = svg('rect', { x: b.x, y: y, width: b.w, height: b.downH, fill: C.removed }, el); svgTitle(r1, b.ts + ': ' + b.total + ' events'); }
+    if (b.chgH) { y -= b.chgH; var r2 = svg('rect', { x: b.x, y: y, width: b.w, height: b.chgH, fill: C.changed }, el); svgTitle(r2, b.ts + ': ' + b.total + ' events'); }
+    if (b.upH) { y -= b.upH; var r3 = svg('rect', { x: b.x, y: y, width: b.w, height: b.upH, fill: C.added }, el); svgTitle(r3, b.ts + ': ' + b.total + ' events'); }
   });
 }
 function monJumpToEvent(ev) {
+  function doFocus() {
+    var focusIds = [ev.detected_by, ev.object_id].filter(function (id) { return !!nodes[id]; });
+    if (focusIds.length) focusOn(ev.summary || ev.event_type, focusIds, []);
+  }
   var idx = monFindRunIndex(hist.runs, ev.run_id);
-  if (idx >= 0) histGo(idx);
-  var focusIds = [ev.detected_by, ev.object_id].filter(function (id) { return !!nodes[id]; });
-  if (focusIds.length) focusOn(ev.summary || ev.event_type, focusIds, []);
+  if (idx >= 0 && (idx !== hist.index || hist.timer)) histGo(idx, doFocus);
+  else doFocus();
 }
 function monRenderRows() {
   var tbody = $('mon-tbody'); if (!tbody) return;

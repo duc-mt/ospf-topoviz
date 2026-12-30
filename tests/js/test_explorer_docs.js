@@ -109,6 +109,38 @@ test('a changed cost shows the old one, and pipes or line breaks in names cannot
   assert.ok(text.includes('40 (was 10)'), 'cost'); assert.ok(text.includes('edge\\|2 name'), 'name');
   assert.strictEqual(S.mdCell(''), '\u2014'); assert.strictEqual(S.mdCell(null), '\u2014');
 });
+test('M7: specIsBridge and buildSpec respect time: previous when a ring-closing link was added', () => {
+  const s = {
+    meta: { generated: '2026-12-01T00:00:00Z', version: '1.0', areas: ['0.0.0.0'] },
+    nodes: [
+      { id: '10.0.0.1', title: 'R1', kind: 'router', areas: ['0.0.0.0'] },
+      { id: '10.0.0.2', title: 'R2', kind: 'router', areas: ['0.0.0.0'] },
+      { id: '10.0.0.3', title: 'R3', kind: 'router', areas: ['0.0.0.0'] },
+    ],
+    links: [
+      { id: 'l12', a: '10.0.0.1', b: '10.0.0.2', parallel: 1, ends: [{ from: '10.0.0.1', metric: 10 }, { from: '10.0.0.2', metric: 10 }] },
+      { id: 'l23', a: '10.0.0.2', b: '10.0.0.3', parallel: 1, ends: [{ from: '10.0.0.2', metric: 10 }, { from: '10.0.0.3', metric: 10 }] },
+      { id: 'l13', a: '10.0.0.1', b: '10.0.0.3', status: 'added', parallel: 1, ends: [{ from: '10.0.0.1', metric: 10 }, { from: '10.0.0.3', metric: 10 }] },
+    ],
+    diagnostics: { changes: { baseline: true } },
+  };
+  assert.strictEqual(S.specIsBridge(s, s.links[0]), false);
+  assert.strictEqual(S.specIsBridge(s, s.links[0], { time: 'previous' }), true);
+  const prev = S.buildSpec(s, { time: 'previous' });
+  assert.ok(prev.includes('Single path (SPOF)'), prev);
+  assert.ok(!prev.includes('Redundant (alternate path exists)'), prev);
+});
+test('M7: buildSpec with O(N+E) Tarjan bridges handles 1200-node graph under 150 ms', () => {
+  const N = 1200, nodes = [], links = [];
+  for (let i = 0; i < N; i++) nodes.push({ id: 'r' + i, title: 'R' + i, kind: 'router', areas: ['0.0.0.0'] });
+  for (let i = 0; i < N - 1; i++) links.push({ id: 'l' + i, a: 'r' + i, b: 'r' + (i + 1), parallel: 1, ends: [{ from: 'r' + i, metric: 10 }, { from: 'r' + (i + 1), metric: 10 }] });
+  const big = { meta: { generated: '2026-12-01T00:00:00Z', version: '1.0', areas: ['0.0.0.0'] }, nodes, links, diagnostics: {} };
+  const t0 = process.hrtime.bigint();
+  const out = S.buildSpec(big, {});
+  const ms = Number(process.hrtime.bigint() - t0) / 1e6;
+  assert.ok(out.includes('Single path (SPOF)'));
+  assert.ok(ms < 150, 'buildSpec took ' + ms.toFixed(1) + ' ms');
+});
 
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);
