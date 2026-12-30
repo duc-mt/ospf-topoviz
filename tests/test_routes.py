@@ -633,3 +633,14 @@ def test_router_lsdb_failure_is_still_fatal(tmp_path, monkeypatch):
     conn = _Conn({"router": ""})
     with pytest.raises(PollerError):
         _poller(tmp_path, monkeypatch, conn).poll()
+
+
+def test_code_style_route_regex_avoids_quadratic_redos():
+    import time
+
+    for payload in ("O" + " " * 15000 + "x\n", "O" + " a" * 4000 + "\n"):
+        start = time.perf_counter()
+        result = parse_routes("ios", payload)
+        elapsed = time.perf_counter() - start
+        assert result == []
+        assert elapsed < 0.2, f"ReDoS backtracking took {elapsed:.3f}s"

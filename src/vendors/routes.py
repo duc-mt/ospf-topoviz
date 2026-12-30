@@ -58,7 +58,8 @@ _NX_TYPES = {
 
 # IOS / EOS / FRR: "<codes> <prefix>[/len] [ad/metric] <next-hop text>"
 _ROUTE = re.compile(
-    rf"^\s*(?P<codes>[A-Za-z][A-Za-z0-9*>+%\s]*?)\s+(?P<prefix>{_IP})(?:/(?P<len>\d{{1,2}}))?"
+    rf"^\s*(?P<codes>[A-Za-z][A-Za-z0-9*>+%]*(?:[ \t]+[A-Za-z0-9*>+%]{{1,4}}){{0,2}})"
+    rf"[ \t]+(?P<prefix>{_IP})(?:/(?P<len>\d{{1,2}}))?"
     r"\s+\[(?P<ad>\d+)/(?P<metric>\d+)\](?P<rest>.*)$"
 )
 _CONTINUATION = re.compile(r"^\s+\*?\s*(?:\[\d+/\d+\]\s+)?(?P<rest>via\s+.*)$")
