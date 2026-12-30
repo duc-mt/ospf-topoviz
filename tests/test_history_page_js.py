@@ -52,10 +52,14 @@ def observed(tmp_path_factory):
     smallest = realistic()
     for node in sorted(smallest.nodes)[-3:]:
         smallest.remove_node(node)
+    newest = realistic()
+    for node in sorted(newest.nodes)[-2:]:
+        newest.remove_node(node)
     ids = [
         "20261027T010000Z-aaaaaaaa",
         "20261027T020000Z-bbbbbbbb",
         "20261027T030000Z-cccccccc",
+        "20261027T040000Z-dddddddd",
     ]
     scenes = {
         ids[0]: build_scene(
@@ -70,8 +74,17 @@ def observed(tmp_path_factory):
         run_summary(ids[1], smaller.number_of_nodes(), smaller.number_of_edges()),
         run_summary(ids[0], smallest.number_of_nodes(), smallest.number_of_edges()),
     ]
+    newest_payload = {
+        "run": run_summary(ids[3], newest.number_of_nodes(), newest.number_of_edges()),
+        "scene": build_scene(
+            newest, TopologyDiff(), VisualOptions(), history={"run_id": ids[3]}
+        ),
+    }
     fixture = folder / "fixture.json"
-    fixture.write_text(json.dumps({"runs": runs, "scenes": scenes}), encoding="utf-8")
+    fixture.write_text(
+        json.dumps({"runs": runs, "scenes": scenes, "newest": newest_payload}),
+        encoding="utf-8",
+    )
     proc = subprocess.run(
         [NODE, str(JS_DIR / "test_history.js"), str(page), str(fixture)],
         cwd=JS_DIR,
@@ -86,6 +99,7 @@ def observed(tmp_path_factory):
         "live": live.number_of_nodes(),
         "smaller": smaller.number_of_nodes(),
         "smallest": smallest.number_of_nodes(),
+        "newest": newest.number_of_nodes(),
     }
     return out
 
@@ -183,6 +197,28 @@ def test_with_a_single_run_the_slider_cannot_move(observed):
         and observed["single"]["barHidden"] is False
     )
     assert "Run 1 of 1" in observed["single"]["label"]
+
+
+def test_sse_topology_updated_refreshes_live_scene_and_canvas(observed):
+    sse_live = observed["sseLive"]
+    newest_id = observed["ids"][3]
+    assert sse_live["requests"] == [f"api/history/{newest_id}/scene"]
+    assert sse_live["svgNodes"] == observed["counts"]["newest"]
+    assert "Run 4 of 4" in sse_live["label"]
+    assert sse_live["value"] == "3" and sse_live["max"] == "3"
+    assert sse_live["latestNewRequests"] == 0
+    assert sse_live["latestSvgNodes"] == observed["counts"]["newest"]
+
+
+def test_sse_topology_updated_does_not_hijack_history_view(observed):
+    sse_past = observed["ssePast"]
+    newest_id = observed["ids"][3]
+    assert sse_past["svgNodes"] == observed["counts"]["smallest"]
+    assert sse_past["value"] == "0" and sse_past["max"] == "3"
+    assert "Run 1 of 4" in sse_past["label"] and sse_past["pastClass"] == "past"
+    assert sse_past["afterLatestRequests"] == [f"api/history/{newest_id}/scene"]
+    assert sse_past["afterLatestNodes"] == observed["counts"]["newest"]
+    assert "Run 4 of 4" in sse_past["afterLatestLabel"]
 
 
 def test_none_of_this_raised_a_javascript_error(observed):

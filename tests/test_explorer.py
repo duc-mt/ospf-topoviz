@@ -111,6 +111,38 @@ def test_parallel_links_are_drawn_as_one_with_a_count_and_a_breakdown():
     assert plain["parallel"] == 1 and plain["members"] == []
 
 
+def test_parallel_links_export_per_member_spf_srlgs():
+    g = realistic()
+    g.edges[f"{P}1", f"{P}4"]["metric"] = 10
+    g.edges[f"{P}1", f"{P}4"]["interface_address"] = "10.12.1.1"
+    g.edges[f"{P}1", f"{P}4"]["te"] = {"remote_ip": "10.12.1.2", "srlgs": [100]}
+    g.edges[f"{P}1", f"{P}4"]["parallel_links"] = [
+        {
+            "metric": 20,
+            "interface_address": "10.12.2.1",
+            "te": {"remote_ip": "10.12.2.2", "srlgs": [200]},
+        }
+    ]
+    g.edges[f"{P}4", f"{P}1"]["metric"] = 10
+    g.edges[f"{P}4", f"{P}1"]["interface_address"] = "10.12.1.2"
+    g.edges[f"{P}4", f"{P}1"]["te"] = {"remote_ip": "10.12.1.1", "srlgs": [100]}
+    g.edges[f"{P}4", f"{P}1"]["parallel_links"] = [
+        {
+            "metric": 20,
+            "interface_address": "10.12.2.2",
+            "te": {"remote_ip": "10.12.2.1", "srlgs": [200]},
+        }
+    ]
+    link = by_id(build_scene(g, TopologyDiff())["links"])[f"{P}1|{P}4"]
+    assert link["srlgs"] == [100, 200]
+    assert link["spfMembers"] == {
+        "ab": [{"cost": 10, "srlgs": [100]}, {"cost": 20, "srlgs": [200]}],
+        "ba": [{"cost": 10, "srlgs": [100]}, {"cost": 20, "srlgs": [200]}],
+    }
+    assert link["members"][0]["srlgs"] == [100]
+    assert link["members"][1]["srlgs"] == [200]
+
+
 def test_routers_carry_a_role_and_the_scene_names_the_backbone_and_platform():
     s = scene()
     nodes = by_id(s["nodes"])

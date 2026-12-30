@@ -229,6 +229,43 @@ test('SRLG failure disables every link carrying that SRLG and updates ECMP & bla
   const bl = E.simBlast(SM, st, [R(1)]);
   assert.ok(bl.isolated.includes(R(10)), 'SRLG 100 failure isolates R10');
 });
+test('H21: dijkstra() accepts disabledSrlgs as its 8th parameter', () => {
+  const srlgScene = JSON.parse(JSON.stringify(scene));
+  srlgScene.links.forEach((l) => {
+    if (l.id === linkId(1, 8) || l.id === linkId(1, 9)) l.srlgs = [100];
+  });
+  const SM = E.makeGraphModel(srlgScene);
+  const r = E.dijkstra(R(1), R(10), new Set(), new Set(), new Map(), SM, new Set(), new Set([100]));
+  assert.strictEqual(r.reachable, false);
+  assert.strictEqual(r.cost, Infinity);
+});
+test('H21: simDrainImpact() respects disabledSrlgs', () => {
+  const srlgScene = JSON.parse(JSON.stringify(scene));
+  srlgScene.links.forEach((l) => {
+    if (l.id === linkId(1, 3)) l.srlgs = [100];
+  });
+  const SM = E.makeGraphModel(srlgScene);
+  const impact = E.simDrainImpact(SM, R(2), R(1), state({ disabledSrlgs: new Set([100]) }));
+  assert.ok(impact.stranded.includes(R(4)), 'R4 is stranded when SRLG 100 disables R1-R3');
+  assert.ok(impact.stranded.includes(R(7)), 'R7 is stranded behind R4');
+});
+test('H21: parallel link with diverse SRLGs falls back to surviving member cost', () => {
+  const parScene = JSON.parse(JSON.stringify(scene));
+  const l12 = parScene.links.find((l) => l.id === linkId(1, 2));
+  l12.parallel = 2;
+  l12.srlgs = [100, 200];
+  l12.members = [{ metric: 10, srlgs: [100] }, { metric: 25, srlgs: [200] }];
+  l12.spfMembers = {
+    ab: [{ cost: 10, srlgs: [100] }, { cost: 25, srlgs: [200] }],
+    ba: [{ cost: 10, srlgs: [100] }, { cost: 25, srlgs: [200] }],
+  };
+  const PM = E.makeGraphModel(parScene);
+  const oneDown = E.dijkstra(R(1), R(4), new Set(), new Set(), new Map(), PM, new Set(), new Set([100]));
+  assert.strictEqual(oneDown.reachable, true);
+  assert.strictEqual(oneDown.cost, 35, 'uses surviving parallel member cost 25 + 10');
+  const bothDown = E.dijkstra(R(1), R(4), new Set(), new Set(), new Map(), PM, new Set(), new Set([100, 200]));
+  assert.strictEqual(bothDown.cost, 40, 'falls back to R1>R3>R4 when both SRLGs are down');
+});
 
 console.log('parity with the Python SPF (correlation.spf) on the exported scene');
 test('every router, every node: same distances', () => {
@@ -377,6 +414,65 @@ if (!JSDOM) {
   test('the sidebar shows the area coverage status (an area hides behind ABR R3)', () => {
     const cards = [...d.querySelectorAll('#diag .card.ac')].map((c) => c.textContent);
     assert.ok(cards.some((t) => t.includes('An area behind an ABR is not polled') && t.includes(R(3))), cards.join(' | '));
+  });
+  test('H21: light theme updates adjacency stateColor() on rendered links', () => {
+    const s = JSON.parse(JSON.stringify(fixture.scene));
+    const l = s.links.find((k) => k.id === linkId(1, 2));
+    l.state = 'ExStart';
+    const d2 = new JSDOM(fixture.html, { runScripts: 'dangerously', pretendToBeVisual: true, url: 'http://localhost/' });
+    const w2 = d2.window, doc2 = w2.document, X2 = w2.__explorer;
+    X2.loadScene(s);
+    doc2.getElementById('b-theme').click(); // auto -> light
+    assert.strictEqual(doc2.documentElement.getAttribute('data-theme'), 'light');
+    const vis = doc2.querySelector(`[data-link="${linkId(1, 2)}"] line.vis`);
+    assert.strictEqual(vis.getAttribute('stroke'), '#ea580c');
+  });
+  test('H21: SRLG-disabled link hides cost label, shows DOWN in popover, paints minimap red, and spares diverse parallel link', () => {
+    const s = JSON.parse(JSON.stringify(fixture.scene));
+    const l24 = s.links.find((k) => k.id === linkId(2, 4));
+    l24.srlgs = [100];
+    l24.metric = 137;
+    l24.spf = { ab: 137, ba: 137 };
+    l24.ends = [{ from: l24.a, to: l24.b, metric: 137 }, { from: l24.b, to: l24.a, metric: 137 }];
+    const l13 = s.links.find((k) => k.id === linkId(1, 3));
+    l13.parallel = 2;
+    l13.srlgs = [100, 200];
+    l13.members = [{ metric: 10, srlgs: [100] }, { metric: 25, srlgs: [200] }];
+    l13.spfMembers = { ab: [{ cost: 10, srlgs: [100] }, { cost: 25, srlgs: [200] }], ba: [{ cost: 10, srlgs: [100] }, { cost: 25, srlgs: [200] }] };
+    s.meta.srlgs = [100, 200];
+    const strokes = [];
+    const fakeCtx = {
+      clearRect() {}, setTransform() {}, beginPath() {}, moveTo() {}, lineTo() {}, arc() {}, fill() {}, strokeRect() {}, fillRect() {},
+      stroke() { strokes.push(this.strokeStyle); },
+      set strokeStyle(v) { this._ss = v; }, get strokeStyle() { return this._ss; },
+    };
+    const d2 = new JSDOM(fixture.html, {
+      runScripts: 'dangerously', pretendToBeVisual: true, url: 'http://localhost/',
+      beforeParse(win) {
+        Object.defineProperty(win.navigator, 'userAgent', { value: 'explorer-test-browser', configurable: true });
+        win.HTMLCanvasElement.prototype.getContext = function () { return fakeCtx; };
+      },
+    });
+    const w2 = d2.window, doc2 = w2.document, X2 = w2.__explorer;
+    X2.loadScene(s);
+    doc2.getElementById('b-sim').click();
+    const sel = doc2.getElementById('sim-srlg');
+    sel.value = '100';
+    sel.dispatchEvent(new w2.Event('change'));
+    // Cost label 137 must NOT appear on the SRLG-disabled link
+    const labelTexts = [...doc2.querySelectorAll('#labels text')].map((t) => t.textContent.trim());
+    assert.ok(!labelTexts.includes('137'), 'expected cost label 137 hidden, got ' + labelTexts.join(','));
+    // Popover must report DOWN in simulation
+    fire(doc2.querySelector(`[data-link="${linkId(2, 4)}"] .hit`), 'mousedown');
+    fire(doc2.querySelector(`[data-link="${linkId(2, 4)}"] .hit`), 'mouseup');
+    assert.ok(doc2.getElementById('sim-pop').textContent.includes('DOWN in the simulation'), doc2.getElementById('sim-pop').textContent);
+    // Minimap must paint SRLG-disabled link in C.simBad
+    strokes.length = 0;
+    X2.drawMinimap();
+    assert.ok(strokes.includes(X2.palette().simBad), 'expected minimap stroke with simBad');
+    // Parallel link R1-R3 with surviving SRLG 200 must stay UP (only R2-R4 has 1 line + 1 X group = 2 .sim-disabled nodes)
+    assert.strictEqual(doc2.querySelectorAll('.sim-disabled').length, 2, 'only R2-R4 should be sim-disabled');
+    assert.strictEqual(X2.sim.active, true);
   });
   test('no script errors at any point', () => assert.deepStrictEqual(errors, []));
   function simCount() { const s = X.sim; return s.disabledLinks.size + s.disabledNodes.size + s.costOverrides.size + s.drainedNodes.size; }

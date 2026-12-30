@@ -158,6 +158,43 @@ def test_a_query_string_does_not_change_the_page(site):
     )
 
 
+def test_root_renders_from_history_when_html_file_is_missing(site):
+    site.run()
+    assert not site.page.exists()
+    response = site.app.handle("GET", "/")
+    assert response.status == 200 and response.content_type.startswith("text/html")
+    body = response.body.decode("utf-8")
+    assert "<!DOCTYPE html>" in body and R1 in body
+
+
+def test_root_renders_fresh_html_when_history_is_newer_than_static_page(site):
+    import os
+
+    site.page.parent.mkdir(parents=True, exist_ok=True)
+    site.page.write_text("<html>stale-static-marker</html>", encoding="utf-8")
+    old = time.time() - 60
+    os.utime(site.page, (old, old))
+    site.run()
+    response = site.app.handle("GET", "/")
+    assert response.status == 200 and response.content_type.startswith("text/html")
+    body = response.body.decode("utf-8")
+    assert (
+        "stale-static-marker" not in body and "<!DOCTYPE html>" in body and R1 in body
+    )
+
+
+def test_root_serves_static_page_when_html_is_newer_than_history(site):
+    import os
+
+    site.run()
+    site.page.parent.mkdir(parents=True, exist_ok=True)
+    site.page.write_text("<html>custom-newer</html>", encoding="utf-8")
+    future = time.time() + 60
+    os.utime(site.page, (future, future))
+    response = site.app.handle("GET", "/")
+    assert response.status == 200 and response.body == b"<html>custom-newer</html>"
+
+
 # ------------------------------------------------------------------- status
 def test_status_before_any_run_is_a_healthy_empty_answer(site):
     data = ok(site.get("/api/status"))
