@@ -761,6 +761,19 @@ class HistoryStore:
             "details": json.loads(row["details_json"]),
         }
 
+    @staticmethod
+    def _normalize_iso_utc(ts: str) -> str:
+        """Normalize an ISO-8601 timestamp (including ``Z`` or offsets) to UTC ``+00:00``."""
+        try:
+            dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+        except ValueError:
+            return ts
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        else:
+            dt = dt.astimezone(UTC)
+        return dt.isoformat()
+
     def query_events(
         self,
         *,
@@ -779,10 +792,10 @@ class HistoryStore:
         params: list[Any] = []
         if since:
             clauses.append("timestamp >= ?")
-            params.append(since)
+            params.append(self._normalize_iso_utc(since))
         if until:
             clauses.append("timestamp <= ?")
-            params.append(until)
+            params.append(self._normalize_iso_utc(until))
         if event_type:
             clauses.append("event_type = ?")
             params.append(event_type)
@@ -823,56 +836,52 @@ class HistoryStore:
         since: str | None = None,
         until: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Aggregate event counts into chronological time buckets (``15m``, ``1h``, or ``1d``)."""
-        clauses: list[str] = []
+        """Aggregate event counts into chronological UTC time buckets (``15m``, ``1h``, or ``1d``)."""
+        clauses: list[str] = ["strftime('%s', timestamp) IS NOT NULL"]
         params: list[Any] = []
         if since:
             clauses.append("timestamp >= ?")
-            params.append(since)
+            params.append(self._normalize_iso_utc(since))
         if until:
             clauses.append("timestamp <= ?")
-            params.append(until)
-        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-        rows = self._select(
-            f"SELECT timestamp, object_status, severity FROM events {where} ORDER BY seq ASC",
-            tuple(params),
-        )
-        buckets: dict[str, dict[str, Any]] = {}
-        for row in rows:
-            ts_str = str(row["timestamp"] or "")
-            try:
-                dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
-            except ValueError:
-                continue
-            if bucket == "1d":
-                key = dt.strftime("%Y-%m-%dT00:00:00+00:00")
-            elif bucket == "15m":
-                minute = (dt.minute // 15) * 15
-                key = dt.replace(minute=minute, second=0, microsecond=0).isoformat()
-            else:
-                key = dt.replace(minute=0, second=0, microsecond=0).isoformat()
-            entry = buckets.setdefault(
-                key,
-                {
-                    "ts": key,
-                    "total": 0,
-                    "up": 0,
-                    "down": 0,
-                    "changed": 0,
-                    "critical": 0,
-                },
+            params.append(self._normalize_iso_utc(until))
+        if bucket == "1d":
+            bucket_expr = "strftime('%Y-%m-%dT00:00:00+00:00', timestamp)"
+        elif bucket == "15m":
+            bucket_expr = (
+                "strftime('%Y-%m-%dT%H:', timestamp) || "
+                "printf('%02d', (CAST(strftime('%M', timestamp) AS INTEGER) / 15) * 15) || "
+                "':00+00:00'"
             )
-            entry["total"] += 1
-            st = str(row["object_status"] or "")
-            if st in ("up", "resolved"):
-                entry["up"] += 1
-            elif st == "down":
-                entry["down"] += 1
-            else:
-                entry["changed"] += 1
-            if row["severity"] == CRITICAL:
-                entry["critical"] += 1
-        return [buckets[k] for k in sorted(buckets)]
+        else:
+            bucket_expr = "strftime('%Y-%m-%dT%H:00:00+00:00', timestamp)"
+        where = " AND ".join(clauses)
+        rows = self._select(
+            f"SELECT "
+            f"  {bucket_expr} AS bucket_ts, "
+            f"  COUNT(*) AS total, "
+            f"  SUM(CASE WHEN object_status IN ('up', 'resolved') THEN 1 ELSE 0 END) AS up_cnt, "
+            f"  SUM(CASE WHEN object_status = 'down' THEN 1 ELSE 0 END) AS down_cnt, "
+            f"  SUM(CASE WHEN object_status NOT IN ('up', 'resolved', 'down') THEN 1 ELSE 0 END) AS changed_cnt, "
+            f"  SUM(CASE WHEN severity = ? THEN 1 ELSE 0 END) AS critical_cnt "
+            f"FROM events "
+            f"WHERE {where} "
+            f"GROUP BY bucket_ts "
+            f"ORDER BY bucket_ts ASC",
+            (CRITICAL, *params),
+        )
+        return [
+            {
+                "ts": str(row["bucket_ts"]),
+                "total": int(row["total"]),
+                "up": int(row["up_cnt"]),
+                "down": int(row["down_cnt"]),
+                "changed": int(row["changed_cnt"]),
+                "critical": int(row["critical_cnt"]),
+            }
+            for row in rows
+            if row["bucket_ts"] is not None
+        ]
 
 
 @dataclass

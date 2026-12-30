@@ -116,10 +116,31 @@ def ok(data: Any, status: HTTPStatus = HTTPStatus.OK) -> Response:
     return json_response(status, {"status": "ok", "data": data})
 
 
+def _is_ascii_digits(text: str) -> bool:
+    return bool(text) and text.isascii() and text.isdigit()
+
+
+def _parse_iso_utc(val: str, name: str) -> str:
+    try:
+        dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
+    except ValueError:
+        raise ApiError(
+            HTTPStatus.BAD_REQUEST,
+            f"'{name}' must be an ISO-8601 timestamp",
+        ) from None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    else:
+        dt = dt.astimezone(UTC)
+    return dt.isoformat()
+
+
 def json_response(
     status: HTTPStatus, payload: dict[str, Any], headers: dict[str, str] | None = None
 ) -> Response:
-    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str)
+    body = json.dumps(
+        payload, ensure_ascii=False, separators=(",", ":"), default=str, allow_nan=False
+    )
     return Response(status, body.encode("utf-8"), JSON_TYPE, headers or {})
 
 
@@ -129,13 +150,18 @@ class EventBroker:
     def __init__(self, max_queue: int = 128) -> None:
         self._max_queue = max_queue
         self._lock = threading.Lock()
+        self._closed = False
         self._subscribers: set[queue.Queue[str | None]] = set()
 
     def subscribe(self) -> queue.Queue[str | None]:
         """Register a new subscriber queue."""
         q: queue.Queue[str | None] = queue.Queue(maxsize=self._max_queue)
         with self._lock:
-            self._subscribers.add(q)
+            if self._closed:
+                with contextlib.suppress(queue.Full):
+                    q.put_nowait(None)
+            else:
+                self._subscribers.add(q)
         return q
 
     def unsubscribe(self, q: queue.Queue[str | None]) -> None:
@@ -148,11 +174,17 @@ class EventBroker:
     ) -> None:
         """Broadcast one SSE event frame to all active subscribers without blocking."""
         payload = json.dumps(
-            data, ensure_ascii=False, separators=(",", ":"), default=str
+            data,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            default=str,
+            allow_nan=False,
         )
         prefix = f"id: {event_id}\n" if event_id else ""
         frame = f"{prefix}event: {event_name}\ndata: {payload}\n\n"
         with self._lock:
+            if self._closed:
+                return
             subs = list(self._subscribers)
         for q in subs:
             try:
@@ -165,12 +197,18 @@ class EventBroker:
                     pass
 
     def close_all(self) -> None:
-        """Signal all open SSE subscribers to close."""
+        """Signal all open SSE subscribers to close, evicting oldest event if a queue is full."""
         with self._lock:
+            self._closed = True
             subs = list(self._subscribers)
         for q in subs:
-            with contextlib.suppress(queue.Full):
-                q.put_nowait(None)
+            for _ in range(max(1, self._max_queue + 2)):
+                try:
+                    q.put_nowait(None)
+                    break
+                except queue.Full:
+                    with contextlib.suppress(queue.Empty):
+                        q.get_nowait()
 
 
 class PollCooldownError(Exception):
@@ -292,7 +330,7 @@ class PollCoordinator:
                 self._last = outcome
                 if reason == "api":
                     self._last_api_finished_mono = time.monotonic()
-            if self._on_complete is not None:
+            if self._on_complete is not None and outcome["error"] is None:
                 try:
                     self._on_complete()
                 except Exception:
@@ -412,13 +450,19 @@ class WebApp:
         self.scheduler: PollScheduler | None = None
         self._scenes: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._scene_lock = threading.Lock()
-        self._last_notified_run_id: str | None = None
+        existing = self.history.list_runs(1)
+        self._last_notified_run_id: str | None = (
+            existing[0]["run_id"] if existing else None
+        )
 
     def _render_explorer_html(self, graph: nx.DiGraph, diff: Any) -> None:
         page = TopologyVisualizer(output_path=self.output_html, options=self.options)
         page.render(graph, diff)
 
     def _notify_poll_done(self) -> None:
+        last = self.coordinator.snapshot().get("last") or {}
+        if last.get("error") is not None:
+            return
         latest = self.history.list_runs(1)
         if latest and latest[0]["run_id"] != self._last_notified_run_id:
             self._last_notified_run_id = latest[0]["run_id"]
@@ -445,6 +489,14 @@ class WebApp:
         split = urlsplit(target)
         path, query = split.path, parse_qs(split.query, keep_blank_values=True)
         try:
+            if path == "/api/events/stream":
+                response = self._error(
+                    HTTPStatus.METHOD_NOT_ALLOWED,
+                    f"{method} is not allowed here; use GET",
+                    path,
+                )
+                response.headers["Allow"] = "GET"
+                return response
             if path == "/api/ingest/lsdb":
                 if method == "POST":
                     return self._ingest_lsdb(body, headers or {}, client_host)
@@ -631,7 +683,7 @@ class WebApp:
         limit = DEFAULT_HISTORY_LIMIT
         if "limit" in query:
             text = self._one(query, "limit")
-            if not text.isdigit() or not 1 <= int(text) <= MAX_HISTORY_LIMIT:
+            if not _is_ascii_digits(text) or not 1 <= int(text) <= MAX_HISTORY_LIMIT:
                 raise ApiError(
                     HTTPStatus.BAD_REQUEST,
                     f"limit must be a whole number from 1 to {MAX_HISTORY_LIMIT}",
@@ -762,7 +814,7 @@ class WebApp:
         limit = DEFAULT_EVENT_LIMIT
         if "limit" in query:
             text = self._one(query, "limit")
-            if not text.isdigit() or not 1 <= int(text) <= MAX_HISTORY_LIMIT:
+            if not _is_ascii_digits(text) or not 1 <= int(text) <= MAX_HISTORY_LIMIT:
                 raise ApiError(
                     HTTPStatus.BAD_REQUEST,
                     f"limit must be a whole number from 1 to {MAX_HISTORY_LIMIT}",
@@ -774,13 +826,7 @@ class WebApp:
                 return None
             val = self._one(query, name)
             if name in ("since", "until"):
-                try:
-                    datetime.fromisoformat(val.replace("Z", "+00:00"))
-                except ValueError:
-                    raise ApiError(
-                        HTTPStatus.BAD_REQUEST,
-                        f"'{name}' must be an ISO-8601 timestamp",
-                    ) from None
+                return _parse_iso_utc(val, name)
             return val
 
         events, total = self.history.query_events(
@@ -809,15 +855,7 @@ class WebApp:
         def opt_iso(name: str) -> str | None:
             if name not in query:
                 return None
-            val = self._one(query, name)
-            try:
-                datetime.fromisoformat(val.replace("Z", "+00:00"))
-            except ValueError:
-                raise ApiError(
-                    HTTPStatus.BAD_REQUEST,
-                    f"'{name}' must be an ISO-8601 timestamp",
-                ) from None
-            return val
+            return _parse_iso_utc(self._one(query, name), name)
 
         series = self.history.event_histogram(
             bucket=bucket,
@@ -998,7 +1036,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _serve_sse(self, app: WebApp, query: dict[str, list[str]]) -> None:
         max_events: int | None = None
-        if "max_events" in query and query["max_events"][0].isdigit():
+        if "max_events" in query and _is_ascii_digits(query["max_events"][0]):
             max_events = max(1, int(query["max_events"][0]))
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")

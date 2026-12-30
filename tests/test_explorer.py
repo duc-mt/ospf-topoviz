@@ -491,3 +491,14 @@ def test_trace_and_findings_reach_the_explorer(cli, tmp_path):
     assert cli("--output", str(target), "--trace", "10.0.0.3") == main.EXIT_OK
     page = embedded(target.read_text(encoding="utf-8"))
     assert page["trace"]["prefix"] == "10.0.0.3/32" and page["trace"]["links"]
+
+
+def test_render_html_rejects_nan_and_infinity_floats():
+    scene = build_scene(realistic(), TopologyDiff())
+    scene["nodes"][0]["x"] = float("nan")
+    with pytest.raises(ValueError):
+        render_html(scene)
+
+    scene["nodes"][0]["x"] = float("inf")
+    with pytest.raises(ValueError):
+        render_html(scene)
