@@ -62,12 +62,12 @@ ENV PATH="/opt/venv/bin:${PATH}" \
 
 WORKDIR /app
 COPY --from=builder /opt/venv /opt/venv
-COPY --chown=appuser:appuser main.py ./
-COPY --chown=appuser:appuser src ./src
-COPY --chown=appuser:appuser samples ./samples
-COPY --chown=appuser:appuser config/settings.yaml.example ./config/settings.yaml.example
+COPY main.py ./
+COPY src ./src
+COPY samples ./samples
+COPY config/settings.yaml.example ./config/settings.yaml.example
 RUN mkdir -p /app/config /app/data /app/output \
-    && chown -R appuser:appuser /app/config /app/data /app/output
+    && chown -R appuser:appuser /app/data /app/output
 
 USER appuser
 

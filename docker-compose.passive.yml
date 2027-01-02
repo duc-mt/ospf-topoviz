@@ -4,9 +4,19 @@ services:
       context: .
       dockerfile: passive/Dockerfile
     container_name: ospf-topoviz-passive-frr
+    cap_drop:
+      - ALL
+    # FRR privilege drop, tc-BPF attachment, and OSPF raw sockets require this minimal set.
     cap_add:
       - NET_ADMIN
       - NET_RAW
+      - SYS_ADMIN
+      - SETUID
+      - SETGID
+      - CHOWN
+      - DAC_OVERRIDE
+    security_opt:
+      - no-new-privileges:true
     environment:
       OSPF_PASSIVE_IFACE: "${OSPF_PASSIVE_IFACE:-gre1}"
       OSPF_PASSIVE_ROUTER_ID: "${OSPF_PASSIVE_ROUTER_ID:-192.0.2.254}"
@@ -31,6 +41,14 @@ services:
     network_mode: "service:ospf-passive-frr"
     depends_on:
       - ospf-passive-frr
+    user: "frr:frrvty"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
     entrypoint: []
     environment:
       OSPF_TOPOVIZ_INGEST_URL: "http://host.docker.internal:8080/api/ingest/lsdb"
@@ -38,7 +56,8 @@ services:
       OSPF_PASSIVE_POLL_SECONDS: "2.0"
       OSPF_PASSIVE_POLL_EXTERNAL: "${OSPF_PASSIVE_POLL_EXTERNAL:-false}"
     volumes:
-      - .:/app:ro
+      - ./passive:/app/passive:ro
+      - ./src:/app/src:ro
       - frr-run:/var/run/frr
     working_dir: /app
     command: ["python3", "-m", "passive.exporter"]

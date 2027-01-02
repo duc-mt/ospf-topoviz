@@ -148,3 +148,23 @@ def test_passive_shell_scripts_pass_bash_syntax_check() -> None:
             ["bash", "-n", str(script)], capture_output=True, text=True
         )
         assert res.returncode == 0, f"{script} failed bash -n:\n{res.stderr}"
+
+
+def test_docker_compose_passive_hardens_capabilities_user_and_mounts() -> None:
+    data = yaml.safe_load(COMPOSE_FILE.read_text(encoding="utf-8"))
+    frr = data["services"]["ospf-passive-frr"]
+    exp = data["services"]["ospf-passive-exporter"]
+
+    assert "ALL" in (frr.get("cap_drop") or [])
+    assert "no-new-privileges:true" in (frr.get("security_opt") or [])
+
+    user = str(exp.get("user") or "").strip()
+    assert user and user not in ("root", "0", "0:0")
+    assert "ALL" in (exp.get("cap_drop") or [])
+    assert "no-new-privileges:true" in (exp.get("security_opt") or [])
+    assert exp.get("read_only") is True
+
+    exp_vols = [str(v) for v in (exp.get("volumes") or ())]
+    assert not any(v.startswith(".:/app") for v in exp_vols)
+    assert any(v.startswith("./passive:/app/passive:ro") for v in exp_vols)
+    assert any(v.startswith("./src:/app/src:ro") for v in exp_vols)
