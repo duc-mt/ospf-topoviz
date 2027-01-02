@@ -421,11 +421,14 @@ function saveLayout() {
   });
   try { if (Object.keys(out).length) localStorage.setItem(STORE, JSON.stringify(out)); else localStorage.removeItem(STORE); } catch (e) { /* private mode */ }
 }
+function validCoordPair(v) {
+  return Array.isArray(v) && v.length >= 2 && typeof v[0] === 'number' && typeof v[1] === 'number' && Number.isFinite(v[0]) && Number.isFinite(v[1]);
+}
 function resetPositions(useSaved) {
   var saved = useSaved ? loadSaved() : {};
   SCENE.nodes.forEach(function (n) {
     var s = saved[n.id];
-    pos[n.id] = s ? { x: s[0], y: s[1] } : { x: n.x, y: n.y };
+    pos[n.id] = validCoordPair(s) ? { x: s[0], y: s[1] } : { x: n.x, y: n.y };
   });
 }
 
@@ -1407,7 +1410,7 @@ function linkTip(l) {
   if (l.virtual) return '<b>' + l.count + ' leaf routers bundled</b><br><span class="k">click the bundle to expand</span>';
   var h = '<b>' + esc(nodeLabel(l.a)) + ' \u2194 ' + esc(nodeLabel(l.b)) + '</b>';
   var tags = [];
-  if (l.status) tags.push(l.status.toUpperCase());
+  if (l.status) tags.push(esc(String(l.status).toUpperCase()));
   if (l.oneWay) tags.push('ONE-WAY (the far end does not advertise it back)');
   if (l.unverified) tags.push('UNVERIFIED (far end not described)');
   if (tags.length) h += '<br><span class="y">' + tags.join(' \u00b7 ') + '</span>';
@@ -1920,7 +1923,7 @@ function buildFindings() {
     det.innerHTML = '<summary><span>' + esc(KIND_TITLE[kind] || kind) + '</span>' + pill(worst === 'critical' ? 'down' : worst === 'warning' ? 'warn' : 'info', worst.toUpperCase()) + '<span class="n">' + groups[kind].length + '</span></summary>';
     groups[kind].forEach(function (f) {
       var b = document.createElement('button'); b.className = 'row'; b.title = f.hint || '';
-      b.innerHTML = '<span class="dot ' + f.severity + '"></span><span>' + esc(f.message) + (f.hint ? '<br><span style="color:var(--muted)">' + esc(f.hint) + '</span>' : '') + '</span>';
+      b.innerHTML = '<span class="dot ' + esc(f.severity) + '"></span><span>' + esc(f.message) + (f.hint ? '<br><span style="color:var(--muted)">' + esc(f.hint) + '</span>' : '') + '</span>';
       b.addEventListener('click', function () { focusOn(f.kind + ': ' + (f.subject || ''), f.focus, []); });
       det.appendChild(b);
     });
@@ -1984,14 +1987,24 @@ $('m-export').onclick = function () {
   download('ospf-layout.json', JSON.stringify({ scope: SCENE.meta.scope, positions: out }, null, 1), 'application/json');
 };
 $('m-import').onclick = function () { $('m-file').click(); };
+function importLayoutData(data) {
+  if (!data || typeof data !== 'object') return 0;
+  var p = (data.positions && typeof data.positions === 'object' && !Array.isArray(data.positions)) ? data.positions : (!Array.isArray(data) ? data : null);
+  if (!p) return 0;
+  var n = 0;
+  Object.keys(p).forEach(function (id) {
+    if (nodes[id] && validCoordPair(p[id])) { pos[id] = { x: p[id][0], y: p[id][1] }; n++; }
+  });
+  if (n > 0) { saveLayout(); render(); }
+  return n;
+}
 $('m-file').onchange = function (ev) {
   var f = ev.target.files[0]; if (!f) return;
   var r = new FileReader();
   r.onload = function () {
     try {
-      var data = JSON.parse(r.result), p = data.positions || data, n = 0;
-      Object.keys(p).forEach(function (id) { if (nodes[id] && Array.isArray(p[id])) { pos[id] = { x: +p[id][0], y: +p[id][1] }; n++; } });
-      saveLayout(); render(); toast('Layout loaded for ' + n + ' node(s)');
+      var n = importLayoutData(JSON.parse(r.result));
+      toast(n ? 'Layout loaded for ' + n + ' node(s)' : 'No valid node positions in layout file');
     } catch (e) { toast('Not a layout file'); }
   };
   r.readAsText(f);
@@ -2738,7 +2751,7 @@ mmSetup();
 render(); fit();
 ready = true;
 histInit();
-window.__explorer = { sim: sim, simApi: { setActive: simSetActive, reset: simReset, toggleLink: simToggleLink, toggleNode: simToggleNode, toggleDrain: simToggleDrain, toggleSrlg: function (id) { simToggleSrlg(sim, id); simRefresh(); }, setCost: simSetCost, setSource: simSetSource, setTarget: simSetTarget, refresh: simRefresh, result: function () { return simRes; }, drainImpact: simDrainImpact }, graphModel: GM, palette: function () { return C; }, state: state, nodes: nodes, links: links, pos: pos, render: render, fit: fit, loadScene: loadScene, histGo: histGo, monitoring: { toggle: monToggle, load: monLoad, jump: monJumpToEvent }, setTime: setTime, goTo: goTo, afterView: afterView, drawMinimap: drawMinimap, cleanSvg: cleanSvgText, spec: specText, buildSpec: buildSpec, cliRunbook: cliRunbook, focusOn: focusOn, select: select, runSearch: runSearch, model: function () { return model; } };
+window.__explorer = { sim: sim, simApi: { setActive: simSetActive, reset: simReset, toggleLink: simToggleLink, toggleNode: simToggleNode, toggleDrain: simToggleDrain, toggleSrlg: function (id) { simToggleSrlg(sim, id); simRefresh(); }, setCost: simSetCost, setSource: simSetSource, setTarget: simSetTarget, refresh: simRefresh, result: function () { return simRes; }, drainImpact: simDrainImpact }, graphModel: GM, palette: function () { return C; }, state: state, nodes: nodes, links: links, pos: pos, render: render, fit: fit, importLayout: importLayoutData, loadScene: loadScene, histGo: histGo, monitoring: { toggle: monToggle, load: monLoad, jump: monJumpToEvent }, setTime: setTime, goTo: goTo, afterView: afterView, drawMinimap: drawMinimap, cleanSvg: cleanSvgText, spec: specText, buildSpec: buildSpec, cliRunbook: cliRunbook, focusOn: focusOn, select: select, runSearch: runSearch, model: function () { return model; } };
 })();
 </script>
 </body>

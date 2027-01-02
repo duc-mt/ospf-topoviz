@@ -346,3 +346,137 @@ def test_the_head_script_picks_the_theme_before_the_page_script_runs(observed):
     assert (
         head["pageDefaultLight"] == "light" and head["pageDefaultDark"] == "dark"
     )  # an explicit page default is not "auto"
+
+
+def test_layout_import_rejects_non_finite_coords_and_escapes_severity_status(tmp_path):
+    crafted_severity = 'warning" data-pwn="1'
+    page = write_explorer(
+        tmp_path / "l5.html",
+        realistic(),
+        TopologyDiff(
+            findings=[
+                Finding(
+                    "neighbor",
+                    "ADJ_NOT_FULL",
+                    "warning",
+                    P + "1",
+                    P + "4",
+                    "normal",
+                    "",
+                    {},
+                ).to_dict(),
+                {
+                    "kind": "ADJ_NOT_FULL",
+                    "severity": crafted_severity,
+                    "message": "crafted",
+                    "hint": "",
+                    "subject": P + "1",
+                    "router": P + "1",
+                },
+            ]
+        ),
+    )
+    script = r"""
+const { JSDOM, VirtualConsole } = require('jsdom');
+const fs = require('fs');
+const file = process.argv[1];
+const errors = [];
+const wait = ms => new Promise(r => setTimeout(r, ms));
+function open(storage) {
+  const vc = new VirtualConsole();
+  vc.on('jsdomError', e => errors.push(String(e.stack || e)));
+  return new JSDOM(fs.readFileSync(file, 'utf8'), {
+    runScripts: 'dangerously',
+    pretendToBeVisual: true,
+    url: 'http://localhost/explorer.html',
+    virtualConsole: vc,
+    beforeParse(w) {
+      for (const k of Object.keys(storage || {})) w.localStorage.setItem(k, storage[k]);
+    },
+  });
+}
+(async () => {
+  const dom = open();
+  const w = dom.window, d = w.document;
+  await wait(150);
+  const X = w.__explorer;
+  // L5a: buildFindings severity attribute escaping
+  X.state.sev['warning" data-pwn="1'] = true;
+  d.querySelector('#sevchips .chip').click();
+  const pwnFindingAttr = !!d.querySelector('#findings [data-pwn]');
+
+  // L5b: linkTip status escaping
+  const linkEl = d.querySelector('g[data-link]');
+  const lid = linkEl.getAttribute('data-link');
+  X.model().linkById[lid].status = '<img src=x onerror=1>';
+  const hit = linkEl.querySelector('.hit');
+  hit.dispatchEvent(new w.MouseEvent('mouseover', { bubbles: true, cancelable: true, view: w, clientX: 200, clientY: 200 }));
+  const tipImgInjected = !!d.querySelector('#tip img');
+  const tipHtml = d.getElementById('tip').innerHTML;
+
+  // L5c: layout import via #m-file rejects non-numeric/non-finite coords
+  const before20 = Object.assign({}, X.pos['10.255.255.20']);
+  const before8 = Object.assign({}, X.pos['10.255.255.8']);
+  const badFile = new w.File([JSON.stringify({ positions: { '10.255.255.20': ['bad', 20], '10.255.255.8': [null, null], '10.255.255.1': [100] } })], 'bad.json');
+  const input = d.getElementById('m-file');
+  Object.defineProperty(input, 'files', { value: [badFile], configurable: true });
+  input.dispatchEvent(new w.Event('change', { bubbles: true }));
+  await wait(60);
+  const after20 = X.pos['10.255.255.20'];
+  const after8 = X.pos['10.255.255.8'];
+  const badImportIgnored = (
+    typeof after20.x === 'number' && Number.isFinite(after20.x) &&
+    typeof after20.y === 'number' && Number.isFinite(after20.y) &&
+    after20.x === before20.x && after20.y === before20.y &&
+    typeof after8.x === 'number' && Number.isFinite(after8.x) &&
+    typeof after8.y === 'number' && Number.isFinite(after8.y) &&
+    after8.x === before8.x && after8.y === before8.y
+  );
+
+  // L5d: corrupted localStorage rejected on reload
+  const dom2 = open({ 'ospf-explorer:layout:v1:default': JSON.stringify({ '10.255.255.20': ['bad', 20], '10.255.255.8': [null, 50] }) });
+  await wait(150);
+  const w2 = dom2.window;
+  const reloadFinite = (
+    typeof w2.__explorer.pos['10.255.255.20'].x === 'number' && Number.isFinite(w2.__explorer.pos['10.255.255.20'].x) &&
+    typeof w2.__explorer.pos['10.255.255.8'].x === 'number' && Number.isFinite(w2.__explorer.pos['10.255.255.8'].x)
+  );
+  dom2.window.close();
+
+  // L5e: direct JS NaN/Infinity via importLayout helper
+  const hasImportLayout = typeof X.importLayout === 'function';
+  let importLayoutOk = false;
+  if (hasImportLayout) {
+    const rBad = X.importLayout({ positions: { '10.255.255.20': [NaN, 10], '10.255.255.8': [Infinity, 30] } });
+    const rGood = X.importLayout({ positions: { '10.255.255.20': [123, 456] } });
+    importLayoutOk = (
+      rBad === 0 && rGood === 1 &&
+      X.pos['10.255.255.20'].x === 123 && X.pos['10.255.255.20'].y === 456
+    );
+  }
+  dom.window.close();
+
+  console.log(JSON.stringify({
+    pwnFindingAttr, tipImgInjected, tipHtml, badImportIgnored, reloadFinite,
+    hasImportLayout, importLayoutOk, errors: errors.length, errorText: errors.slice(0, 2)
+  }));
+  process.exit(0);
+})();
+"""
+    run = subprocess.run(
+        [NODE, "-e", script, str(page)],
+        cwd=JS_DIR,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=os.environ,
+    )
+    assert run.returncode == 0, run.stderr
+    data = json.loads(run.stdout.strip().splitlines()[-1])
+    assert not data["pwnFindingAttr"]
+    assert not data["tipImgInjected"]
+    assert "&lt;IMG" in data["tipHtml"]
+    assert data["badImportIgnored"]
+    assert data["reloadFinite"]
+    assert data["hasImportLayout"] and data["importLayoutOk"]
+    assert data["errors"] == 0, data["errorText"]

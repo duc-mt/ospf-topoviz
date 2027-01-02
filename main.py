@@ -960,12 +960,21 @@ def serve(args: argparse.Namespace, notifier: TelegramNotifier | None = None) ->
     def poll_once() -> int:
         return run(poll_args, notifier)
 
+    vis_options = VisualOptions.from_settings(settings.get("visualization"))
+    if getattr(args, "theme", None):
+        vis_options = replace(vis_options, theme=args.theme, theme_explicit=True)
+    output_html = (
+        Path(args.output)
+        if getattr(args, "output", None) is not None
+        and Path(args.output).suffix.lower() in (".html", ".htm")
+        else OUTPUT_HTML
+    )
     server = create_server(
         options.host,
         options.port,
         data_dir=DATA_DIR,
-        output_html=OUTPUT_HTML,
-        options=VisualOptions.from_settings(settings.get("visualization")),
+        output_html=output_html,
+        options=vis_options,
         poll_fn=poll_once,
         poll_interval=options.poll_interval,
         poll_cooldown=options.poll_cooldown,
@@ -976,48 +985,58 @@ def serve(args: argparse.Namespace, notifier: TelegramNotifier | None = None) ->
         settings.get("realtime") if isinstance(settings.get("realtime"), dict) else {}
     )
     syslog_srv = None
-    if isinstance(realtime_cfg.get("syslog_trigger"), dict):
-        from src.realtime.syslog_trigger import SyslogTriggerConfig, SyslogTriggerServer
-
-        st_cfg = SyslogTriggerConfig.from_settings(realtime_cfg["syslog_trigger"])
-        if st_cfg.enabled:
-            syslog_srv = SyslogTriggerServer(st_cfg, server.app.coordinator.trigger)
-            syslog_srv.start()
     bgpls_collector = None
-    bgpls_raw = (
-        realtime_cfg.get("bgpls") if isinstance(realtime_cfg.get("bgpls"), dict) else {}
-    )
-    if getattr(args, "bgpls", False) or (
-        isinstance(bgpls_raw, dict) and bgpls_raw.get("enabled")
-    ):
-        from src.realtime.bgpls_collector import BgpLsCollector
-        from src.realtime.bgpls_translator import BgplsConfig
-
-        b_cfg = BgplsConfig.from_settings(bgpls_raw)
-
-        def _on_bgpls_lsdb(lsdb: Lsdb) -> None:
-            try:
-                server.app.ingest.submit_lsdb(lsdb, [], {"device_type": "bgpls"})
-            except PollBusyError as exc:
-                logger.warning("BGP-LS ingest skipped while poll lock held: %s", exc)
-
-        bgpls_collector = BgpLsCollector(b_cfg, on_lsdb=_on_bgpls_lsdb)
-        bgpls_collector.start()
-    shown = "[" + options.host + "]" if ":" in options.host else options.host
-    print(
-        f"[*] Serving the OSPF topology explorer on http://{shown}:{server.server_port}/"
-    )
-    if options.host not in ("127.0.0.1", "localhost", "::1"):
-        print(
-            "[!] The server has no login and can start polls: keep it on a trusted network or behind a proxy."
-        )
     try:
+        if isinstance(realtime_cfg.get("syslog_trigger"), dict):
+            from src.realtime.syslog_trigger import (
+                SyslogTriggerConfig,
+                SyslogTriggerServer,
+            )
+
+            st_cfg = SyslogTriggerConfig.from_settings(realtime_cfg["syslog_trigger"])
+            if st_cfg.enabled:
+                srv = SyslogTriggerServer(st_cfg, server.app.coordinator.trigger)
+                srv.start()
+                syslog_srv = srv
+        bgpls_raw = (
+            realtime_cfg.get("bgpls")
+            if isinstance(realtime_cfg.get("bgpls"), dict)
+            else {}
+        )
+        if getattr(args, "bgpls", False) or (
+            isinstance(bgpls_raw, dict) and bgpls_raw.get("enabled")
+        ):
+            from src.realtime.bgpls_collector import BgpLsCollector
+            from src.realtime.bgpls_translator import BgplsConfig
+
+            b_cfg = BgplsConfig.from_settings(bgpls_raw)
+
+            def _on_bgpls_lsdb(lsdb: Lsdb) -> None:
+                try:
+                    server.app.ingest.submit_lsdb(lsdb, [], {"device_type": "bgpls"})
+                except PollBusyError as exc:
+                    logger.warning(
+                        "BGP-LS ingest skipped while poll lock held: %s", exc
+                    )
+
+            collector = BgpLsCollector(b_cfg, on_lsdb=_on_bgpls_lsdb)
+            collector.start()
+            bgpls_collector = collector
+        shown = "[" + options.host + "]" if ":" in options.host else options.host
+        print(
+            f"[*] Serving the OSPF topology explorer on http://{shown}:{server.server_port}/"
+        )
+        if options.host not in ("127.0.0.1", "localhost", "::1"):
+            print(
+                "[!] The server has no login and can start polls: keep it on a trusted network or behind a proxy."
+            )
         run_server(server)
     finally:
         if bgpls_collector is not None:
             bgpls_collector.stop()
         if syslog_srv is not None:
             syslog_srv.stop()
+        server.server_close()
     return EXIT_OK
 
 
