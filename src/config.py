@@ -407,6 +407,13 @@ def device_entries(
             )
         entry = dict(legacy)
         entry["_legacy"] = True
+        if not _blank(entry.get("host")):
+            host = str(entry["host"]).strip()
+            if not _HOST.match(host):
+                raise ConfigError(
+                    f"{source}: device: {host!r} is not a valid host name or IP address"
+                )
+            entry["host"] = host
         if device_type:
             entry["device_type"] = device_type
         entry.setdefault("priority", 1)
