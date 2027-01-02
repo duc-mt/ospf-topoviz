@@ -556,3 +556,22 @@ def test_run_sh_enables_set_eu_and_cron_script_avoids_double_cleanup() -> None:
     ]
     cleanup_traps = [ln for ln in active_cron if ln.startswith("trap cleanup ")]
     assert cleanup_traps == ["trap cleanup EXIT"]
+
+
+def test_pyproject_build_system_and_console_script_metadata() -> None:
+    import tomllib
+
+    import main
+
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    build_sys = pyproject["build-system"]
+    assert build_sys["build-backend"] == "setuptools.build_meta"
+    assert any("setuptools" in req for req in build_sys["requires"])
+    assert (
+        pyproject["project"]["urls"]["Repository"]
+        == "https://github.com/duc-mt/ospf-topoviz"
+    )
+    assert pyproject["project"]["scripts"]["ospf-topoviz"] == "main:main"
+    assert "explorer.html" in pyproject["tool"]["setuptools"]["package-data"]["src.web"]
+    assert callable(main.main)
+    assert (ROOT / "src" / "web" / "explorer.html").is_file()

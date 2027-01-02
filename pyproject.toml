@@ -1,3 +1,7 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "ospf-topoviz"
 version = "1.0.0"
@@ -17,8 +21,20 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=7", "ruff>=0.9.0"]
 
+[project.scripts]
+ospf-topoviz = "main:main"
+
 [project.urls]
-Repository = "https://github.com/duc-mt/ospf-lsdb-monitor"
+Repository = "https://github.com/duc-mt/ospf-topoviz"
+
+[tool.setuptools]
+py-modules = ["main"]
+
+[tool.setuptools.packages.find]
+include = ["src*"]
+
+[tool.setuptools.package-data]
+"src.web" = ["explorer.html"]
 
 [tool.ruff]
 target-version = "py311"
