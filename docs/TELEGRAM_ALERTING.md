@@ -78,6 +78,8 @@ You do not need to wait for a scheduled cronjob or run a full network crawl to t
 Send an immediate test alert using current `.env` / `settings.yaml` settings:
 ```bash
 ./run --test-telegram
+# Or test all enabled alerting sinks (Telegram, webhooks, Loki, Zabbix, event_log):
+./run --test-alerts
 ```
 
 ### Manual Network Discovery Trigger
@@ -96,7 +98,7 @@ To run OSPF discovery manually without cron or systemd:
 ## 4. Production Scheduling & Concurrency Safety
 
 ### Option A: Recurring Cronjob with `flock`
-Prevent overlapping discovery runs using the flock wrapper script [`scripts/run_ospf_cron.sh`](file:///home/nms-net/ospf-topoviz/scripts/run_ospf_cron.sh):
+Prevent overlapping discovery runs using the flock wrapper script [`scripts/run_ospf_cron.sh`](../scripts/run_ospf_cron.sh):
 
 ```bash
 # Edit crontab
@@ -110,7 +112,7 @@ Add the following entry (runs every 15 minutes, non-blocking lock):
 ```
 
 How `flock` protects your system:
-- When a poll takes longer than 15 minutes (e.g. slow SSH timeouts across distributed areas), `flock -n /tmp/ospf_topoviz.lock` fails immediately and exits `0` without queueing duplicate processes.
+- When a poll takes longer than 15 minutes (e.g. slow SSH timeouts across distributed areas), `flock -n` on `data/.cron.lock` fails immediately and exits `0` without queueing duplicate processes.
 
 ---
 

@@ -556,3 +556,109 @@ def test_run_sh_enables_set_eu_and_cron_script_avoids_double_cleanup() -> None:
     ]
     cleanup_traps = [ln for ln in active_cron if ln.startswith("trap cleanup ")]
     assert cleanup_traps == ["trap cleanup EXIT"]
+
+
+def test_pyproject_build_system_and_console_script_metadata() -> None:
+    import tomllib
+
+    import main
+
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    build_sys = pyproject["build-system"]
+    assert build_sys["build-backend"] == "setuptools.build_meta"
+    assert any("setuptools" in req for req in build_sys["requires"])
+    assert (
+        pyproject["project"]["urls"]["Repository"]
+        == "https://github.com/duc-mt/ospf-topoviz"
+    )
+    assert pyproject["project"]["scripts"]["ospf-topoviz"] == "main:main"
+    assert "explorer.html" in pyproject["tool"]["setuptools"]["package-data"]["src.web"]
+    assert callable(main.main)
+    assert (ROOT / "src" / "web" / "explorer.html").is_file()
+
+
+def test_docs_and_config_examples_have_no_stale_urls_duplicate_yaml_keys_or_drift(
+    monkeypatch, capsys
+) -> None:
+    import re
+
+    import yaml
+
+    import main
+
+    # 1. No stale URLs, hardcoded home file:// links, or wrong lock path
+    doc_paths = [
+        ROOT / "README.md",
+        ROOT / "pyproject.toml",
+        ROOT / "systemd" / "ospf-topoviz.service",
+        ROOT / "systemd" / "ospf-topoviz.timer",
+        ROOT / "docs" / "TELEGRAM_ALERTING.md",
+    ]
+    forbidden = (
+        "ospf-lsdb-monitor",
+        "m-duc/ospf-topoviz",
+        "file:///home/",
+        "/tmp/ospf_topoviz.lock",
+    )
+    for path in doc_paths:
+        text = path.read_text(encoding="utf-8")
+        for needle in forbidden:
+            assert needle not in text, f"stale reference {needle!r} found in {path}"
+
+    # 2. README yaml code blocks have no duplicate mapping keys
+    class _StrictLoader(yaml.SafeLoader):
+        pass
+
+    def _construct_mapping(loader, node, deep=False):
+        mapping = {}
+        for key_node, value_node in node.value:
+            key = loader.construct_object(key_node, deep=deep)
+            if key in mapping:
+                raise ValueError(f"duplicate YAML key: {key!r}")
+            mapping[key] = loader.construct_object(value_node, deep=deep)
+        return mapping
+
+    _StrictLoader.add_constructor(
+        yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_mapping
+    )
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    yaml_blocks = re.findall(r"```yaml\n(.*?)```", readme, flags=re.DOTALL)
+    assert yaml_blocks, "expected at least one yaml block in README.md"
+    for block in yaml_blocks:
+        yaml.load(block, Loader=_StrictLoader)  # noqa: S506 - SafeLoader subclass
+
+    # 3. settings.yaml.example lets OSPF_MONITOR_USERNAME/PASSWORD override all 3 devices
+    monkeypatch.setenv("OSPF_MONITOR_USERNAME", "env_user")
+    monkeypatch.setenv("OSPF_MONITOR_PASSWORD", "env_pass")
+    monkeypatch.delenv("OSPF_MONITOR_SECRET", raising=False)
+    example_cfg = yaml.safe_load(
+        (ROOT / "config" / "settings.yaml.example").read_text(encoding="utf-8")
+    )
+    entries = device_entries(example_cfg)
+    assert len(entries) == 3
+    for entry in entries:
+        assert entry["username"] == "env_user", entry
+        assert entry["password"] == "env_pass", entry
+
+    # 4. Every CLI flag from main.parse_args(["--help"]) is documented in README.md
+    with pytest.raises(SystemExit):
+        main.parse_args(["--help"])
+    help_text = capsys.readouterr().out
+    flags = sorted(set(re.findall(r"--[a-z][a-z0-9-]+", help_text)) - {"--help"})
+    missing_flags = [f for f in flags if f not in readme]
+    assert missing_flags == [], f"CLI flags missing from README.md: {missing_flags}"
+
+    # 5. aruba_aoscx and HTTP endpoints documented in README.md
+    assert "aruba_aoscx" in readme
+    for ep in (
+        "/api/events",
+        "/api/events/histogram",
+        "/api/events/stream",
+        "/api/ingest/lsdb",
+        "/metrics",
+    ):
+        assert ep in readme, f"endpoint {ep!r} missing from README.md"
+
+    # 6. data/.cron.lock documented in docs/TELEGRAM_ALERTING.md
+    tg_doc = (ROOT / "docs" / "TELEGRAM_ALERTING.md").read_text(encoding="utf-8")
+    assert "data/.cron.lock" in tg_doc

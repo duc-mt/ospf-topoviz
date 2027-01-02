@@ -1,6 +1,6 @@
 [Unit]
 Description=OSPF TopoViz - Recurring Topology Discovery Timer
-Documentation=https://github.com/m-duc/ospf-topoviz
+Documentation=https://github.com/duc-mt/ospf-topoviz
 
 [Timer]
 OnBootSec=3min

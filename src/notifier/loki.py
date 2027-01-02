@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
@@ -9,7 +10,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
@@ -39,6 +40,10 @@ class LokiConfig:
     asn: str = "0"
     watcher_name: str = "ospf-topoviz"
     tenant_id: str = ""
+    username: str = ""
+    password: str = ""
+    bearer_token: str = ""
+    headers: dict[str, str] = field(default_factory=dict)
     timeout: float = 10.0
     max_retries: int = DEFAULT_MAX_RETRIES
     retry_backoff: float = DEFAULT_RETRY_BACKOFF
@@ -49,6 +54,16 @@ class LokiConfig:
         url = str(
             data.get("url") or os.environ.get("OSPF_MONITOR_LOKI_URL") or ""
         ).strip()
+        username = str(
+            data.get("username") or os.environ.get("OSPF_MONITOR_LOKI_USERNAME") or ""
+        ).strip()
+        password = str(
+            data.get("password") or os.environ.get("OSPF_MONITOR_LOKI_PASSWORD") or ""
+        ).strip()
+        bearer_token = str(
+            data.get("bearer_token") or os.environ.get("OSPF_MONITOR_LOKI_TOKEN") or ""
+        ).strip()
+        headers = {str(k): str(v) for k, v in (data.get("headers") or {}).items()}
         return cls(
             enabled=parse_bool(data.get("enabled"), False),
             url=url,
@@ -56,6 +71,10 @@ class LokiConfig:
             asn=str(data.get("asn") or "0"),
             watcher_name=str(data.get("watcher_name") or "ospf-topoviz"),
             tenant_id=str(data.get("tenant_id") or ""),
+            username=username,
+            password=password,
+            bearer_token=bearer_token,
+            headers=headers,
             timeout=float(data.get("timeout", 10.0)),
             max_retries=max(
                 0, min(int(data.get("max_retries", DEFAULT_MAX_RETRIES)), 5)
@@ -75,6 +94,13 @@ class LokiExporter:
 
     def __init__(self, config: LokiConfig) -> None:
         self.config = config
+
+    def _sanitize_error(self, value: Any) -> str:
+        text = sanitize_url(value)
+        for secret in (self.config.bearer_token, self.config.password):
+            if secret:
+                text = text.replace(secret, "[REDACTED]")
+        return text
 
     @staticmethod
     def _ns_timestamp(iso_ts: str) -> str:
@@ -123,14 +149,25 @@ class LokiExporter:
         if not validate_http_url(self.config.url):
             logger.warning(
                 "Grafana Loki push rejected invalid URL: %s",
-                sanitize_url(self.config.url),
+                self._sanitize_error(self.config.url),
             )
             return False
         payload = self.build_payload(events)
         body = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
-        headers = {"Content-Type": "application/json; charset=utf-8"}
-        if self.config.tenant_id:
+        headers = {
+            "Content-Type": "application/json; charset=utf-8",
+            **self.config.headers,
+        }
+        lower_keys = {k.lower() for k in headers}
+        if self.config.tenant_id and "x-scope-orgid" not in lower_keys:
             headers["X-Scope-OrgID"] = self.config.tenant_id
+        if "authorization" not in lower_keys:
+            if self.config.bearer_token:
+                headers["Authorization"] = f"Bearer {self.config.bearer_token}"
+            elif self.config.username or self.config.password:
+                raw = f"{self.config.username}:{self.config.password}".encode()
+                token = base64.b64encode(raw).decode("ascii")
+                headers["Authorization"] = f"Basic {token}"
         opener = build_no_redirect_opener()
         max_attempts = max(0, int(self.config.max_retries)) + 1
         for attempt in range(max_attempts):
@@ -158,6 +195,8 @@ class LokiExporter:
                     if delay > 0:
                         time.sleep(delay)
                     continue
-                logger.warning("Grafana Loki push failed: %s", sanitize_url(exc))
+                logger.warning(
+                    "Grafana Loki push failed: %s", self._sanitize_error(exc)
+                )
                 return False
         return False
