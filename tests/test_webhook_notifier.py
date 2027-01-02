@@ -60,7 +60,12 @@ def test_webhook_slack_payload_format_and_severity_filter() -> None:
 
 
 def test_webhook_teams_discord_generic_formats() -> None:
-    for fmt, key in (("teams", "@type"), ("discord", "content"), ("generic", "title")):
+    for fmt, key in (
+        ("teams", "attachments"),
+        ("teams_legacy", "@type"),
+        ("discord", "content"),
+        ("generic", "title"),
+    ):
         n = WebhookNotifier(
             WebhookConfig(enabled=True, url="https://x.test", format=fmt)
         )
@@ -378,3 +383,97 @@ def test_webhook_env_url_does_not_bleed_across_multiple_entries(monkeypatch) -> 
         {"alerting": {"webhooks": [{"name": "only", "enabled": True, "url": ""}]}}
     )
     assert disp_single.webhooks[0].config.url == "https://slack.example/secret"
+
+
+def test_webhook_teams_adaptive_card_and_legacy_message_card() -> None:
+    teams = WebhookNotifier(
+        WebhookConfig(enabled=True, url="https://teams.example/hook", format="teams")
+    )
+    card_crit = teams.format_payload("Core Down", "x" * 5000, "critical")
+    assert card_crit["type"] == "message"
+    att = card_crit["attachments"][0]
+    assert att["contentType"] == "application/vnd.microsoft.card.adaptive"
+    content = att["content"]
+    assert content["type"] == "AdaptiveCard"
+    assert content["version"] == "1.4"
+    assert content["body"][0]["color"] == "Attention"
+    assert len(content["body"][1]["text"]) <= 4000
+
+    assert (
+        teams.format_payload("Warn", "Body", "warning")["attachments"][0]["content"][
+            "body"
+        ][0]["color"]
+        == "Warning"
+    )
+    assert (
+        teams.format_payload("Info", "Body", "info")["attachments"][0]["content"][
+            "body"
+        ][0]["color"]
+        == "Good"
+    )
+
+    legacy = WebhookNotifier(
+        WebhookConfig(
+            enabled=True, url="https://teams.example/legacy", format="teams_legacy"
+        )
+    )
+    msg = legacy.format_payload("Title", "Body", "warning")
+    assert msg["@type"] == "MessageCard"
+    assert msg["themeColor"] == "E67E22"
+
+
+def test_dispatcher_fans_out_alerts_and_exports_concurrently() -> None:
+    import threading
+
+    from src.notifier.loki import LokiConfig, LokiExporter
+    from src.notifier.zabbix import ZabbixConfig, ZabbixExporter
+
+    alert_barrier = threading.Barrier(2, timeout=2.0)
+    wh1 = WebhookNotifier(
+        WebhookConfig(name="w1", enabled=True, url="https://w1.example")
+    )
+    wh2 = WebhookNotifier(
+        WebhookConfig(name="w2", enabled=True, url="https://w2.example")
+    )
+    alert_entered: list[str] = []
+    alert_lock = threading.Lock()
+
+    def _wait_alert(name: str):
+        def _inner(**_kw):
+            alert_barrier.wait()
+            with alert_lock:
+                alert_entered.append(name)
+            return True
+
+        return _inner
+
+    with (
+        patch.object(wh1, "send_alert", side_effect=_wait_alert("w1")),
+        patch.object(wh2, "send_alert", side_effect=_wait_alert("w2")),
+    ):
+        NotifierDispatcher(webhooks=[wh1, wh2]).dispatch_alert(
+            "Title", "Body", level="warning", events=[_ev()]
+        )
+    assert set(alert_entered) == {"w1", "w2"}
+
+    export_barrier = threading.Barrier(2, timeout=2.0)
+    loki = LokiExporter(LokiConfig(enabled=True, url="http://loki.local/push"))
+    zabbix = ZabbixExporter(ZabbixConfig(enabled=True, server="127.0.0.1"))
+    export_entered: list[str] = []
+    export_lock = threading.Lock()
+
+    def _wait_export(name: str):
+        def _inner(_evs):
+            export_barrier.wait()
+            with export_lock:
+                export_entered.append(name)
+            return True
+
+        return _inner
+
+    with (
+        patch.object(loki, "export_events", side_effect=_wait_export("loki")),
+        patch.object(zabbix, "export_events", side_effect=_wait_export("zabbix")),
+    ):
+        NotifierDispatcher(loki=loki, zabbix=zabbix).export_events([_ev()])
+    assert set(export_entered) == {"loki", "zabbix"}

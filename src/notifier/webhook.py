@@ -32,6 +32,7 @@ logger = logging.getLogger("ospf_tracker.notifier.webhook")
 
 _DISCORD_MAX_CONTENT = 2000
 _SLACK_MAX_SECTION = 3000
+_TEAMS_MAX_MESSAGE = 4000
 
 
 def _escape_slack_mrkdwn(text: str) -> str:
@@ -72,7 +73,7 @@ class WebhookConfig:
     name: str = "webhook"
     enabled: bool = False
     url: str = ""
-    format: str = "generic"  # generic | slack | teams | discord
+    format: str = "generic"  # generic | slack | teams | teams_legacy | discord
     min_severity: str = "warning"
     events: list[str] = field(default_factory=list)
     timeout: float = 10.0
@@ -95,7 +96,7 @@ class WebhookConfig:
         elif not url and allow_env_fallback:
             url = os.environ.get("OSPF_MONITOR_WEBHOOK_URL", "").strip()
         fmt = str(data.get("format") or "generic").strip().lower()
-        if fmt not in ("generic", "slack", "teams", "discord"):
+        if fmt not in ("generic", "slack", "teams", "teams_legacy", "discord"):
             fmt = "generic"
         sev = str(data.get("min_severity") or "warning").strip().lower()
         if sev not in SEVERITY_LEVELS:
@@ -167,6 +168,43 @@ class WebhookNotifier(BaseNotifier):
                 ],
             }
         if fmt == "teams":
+            accent = (
+                "Attention"
+                if sev == "critical"
+                else ("Warning" if sev == "warning" else "Good")
+            )
+            return {
+                "type": "message",
+                "attachments": [
+                    {
+                        "contentType": "application/vnd.microsoft.card.adaptive",
+                        "contentUrl": None,
+                        "content": {
+                            "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                            "type": "AdaptiveCard",
+                            "version": "1.4",
+                            "body": [
+                                {
+                                    "type": "TextBlock",
+                                    "text": _truncate_plain(f"[{tag}] {title}", 300),
+                                    "weight": "Bolder",
+                                    "size": "Medium",
+                                    "color": accent,
+                                    "wrap": True,
+                                },
+                                {
+                                    "type": "TextBlock",
+                                    "text": _truncate_plain(
+                                        message, _TEAMS_MAX_MESSAGE
+                                    ),
+                                    "wrap": True,
+                                },
+                            ],
+                        },
+                    }
+                ],
+            }
+        if fmt == "teams_legacy":
             color = (
                 "E74C3C"
                 if sev == "critical"

@@ -431,3 +431,84 @@ def test_zabbix_retries_transient_errors_and_enforces_overall_recv_deadline(
         finally:
             stop_trickle.set()
             t.join(timeout=2)
+
+
+def test_loki_exporter_supports_bearer_basic_auth_custom_headers_and_redacts_secrets(
+    monkeypatch, caplog
+) -> None:
+    import base64
+    import logging
+
+    for env_key in (
+        "OSPF_MONITOR_LOKI_TOKEN",
+        "OSPF_MONITOR_LOKI_USERNAME",
+        "OSPF_MONITOR_LOKI_PASSWORD",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+
+    mock_resp = MagicMock()
+    mock_resp.status = 204
+    mock_resp.__enter__.return_value = mock_resp
+
+    # Bearer token via env
+    monkeypatch.setenv("OSPF_MONITOR_LOKI_TOKEN", "tok-secret")
+    cfg_bearer = LokiConfig.from_dict(
+        {"enabled": True, "url": "http://loki.local/loki/api/v1/push"}
+    )
+    with patch(
+        "urllib.request.OpenerDirector.open", return_value=mock_resp
+    ) as mock_open:
+        assert LokiExporter(cfg_bearer).export_events(_sample_events()) is True
+        req = mock_open.call_args[0][0]
+        assert req.get_header("Authorization") == "Bearer tok-secret"
+
+    # Basic auth via env (no bearer token)
+    monkeypatch.delenv("OSPF_MONITOR_LOKI_TOKEN", raising=False)
+    monkeypatch.setenv("OSPF_MONITOR_LOKI_USERNAME", "lokiuser")
+    monkeypatch.setenv("OSPF_MONITOR_LOKI_PASSWORD", "lokipass")
+    cfg_basic = LokiConfig.from_dict(
+        {"enabled": True, "url": "http://loki.local/loki/api/v1/push"}
+    )
+    expected_basic = base64.b64encode(b"lokiuser:lokipass").decode("ascii")
+    with patch(
+        "urllib.request.OpenerDirector.open", return_value=mock_resp
+    ) as mock_open:
+        assert LokiExporter(cfg_basic).export_events(_sample_events()) is True
+        req = mock_open.call_args[0][0]
+        assert req.get_header("Authorization") == f"Basic {expected_basic}"
+
+    # Explicit headers override auto-generated Authorization and forward custom headers
+    cfg_custom = LokiConfig.from_dict(
+        {
+            "enabled": True,
+            "url": "http://loki.local/loki/api/v1/push",
+            "headers": {"X-Custom": "1", "Authorization": "Bearer custom"},
+        }
+    )
+    with patch(
+        "urllib.request.OpenerDirector.open", return_value=mock_resp
+    ) as mock_open:
+        assert LokiExporter(cfg_custom).export_events(_sample_events()) is True
+        req = mock_open.call_args[0][0]
+        assert req.get_header("Authorization") == "Bearer custom"
+        assert req.get_header("X-custom") == "1"
+
+    # Warning log redacts bearer_token and password
+    cfg_redact = LokiConfig(
+        enabled=True,
+        url="http://loki.local/loki/api/v1/push",
+        bearer_token="tok-secret",
+        password="lokipass",
+        max_retries=0,
+    )
+    with (
+        caplog.at_level(logging.WARNING, logger="ospf_tracker.notifier.loki"),
+        patch(
+            "urllib.request.OpenerDirector.open",
+            side_effect=OSError("failed with tok-secret and lokipass"),
+        ),
+    ):
+        assert LokiExporter(cfg_redact).export_events(_sample_events()) is False
+    assert "tok-secret" not in caplog.text
+    assert "lokipass" not in caplog.text
+    assert "[REDACTED]" in caplog.text

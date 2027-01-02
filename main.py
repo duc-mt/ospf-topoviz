@@ -222,6 +222,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="send a test alert message to Telegram using current configuration and exit",
     )
     ap.add_argument(
+        "--test-alerts",
+        action="store_true",
+        help="send a test alert/event to all enabled alerting sinks (Telegram, webhooks, Loki, Zabbix, event_log) and exit",
+    )
+    ap.add_argument(
         "--show-bgpls-config",
         action="store_true",
         help="print ready-to-paste BGP-LS configuration snippets for IOS-XR, NX-OS, FRR/VyOS, EOS, and Junos and exit",
@@ -713,6 +718,26 @@ def run(args: argparse.Namespace, notifier: TelegramNotifier | None = None) -> i
             "[!] Failed to deliver test alert. Check credentials, chat ID, and network logs."
         )
         return EXIT_ERROR
+
+    if getattr(args, "test_alerts", False):
+        from src.notifier.dispatcher import NotifierDispatcher
+
+        try:
+            raw_settings = load_settings(args.config, required=False)
+        except (ConfigError, OSError):
+            raw_settings = {}
+        dispatcher = NotifierDispatcher.from_settings(
+            raw_settings, telegram=notifier, state_dir=DATA_DIR
+        )
+        results = dispatcher.test_all_sinks()
+        if not results:
+            print(
+                "[!] No alerting sinks are enabled. Enable Telegram, webhooks, Loki, Zabbix, or event_log in .env or config/settings.yaml."
+            )
+            return EXIT_ERROR
+        for name, ok, detail in results:
+            print(f"  [{'PASS' if ok else 'FAIL'}] {name}: {detail}")
+        return EXIT_OK if all(ok for _, ok, _ in results) else EXIT_ERROR
 
     if args.serve:
         return serve(args, notifier)

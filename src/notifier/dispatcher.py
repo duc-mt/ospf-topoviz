@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 from src.events import TopologyEvent
@@ -122,7 +124,7 @@ class NotifierDispatcher:
         metadata: dict[str, Any] | None = None,
         events: Sequence[TopologyEvent] = (),
     ) -> None:
-        """Send an alert to enabled Telegram and matching Webhook notifiers without raising."""
+        """Send an alert to enabled Telegram and matching Webhook notifiers concurrently without raising."""
         sinks: list[BaseNotifier] = []
         if self.telegram is not None and self.telegram.config.enabled:
             sinks.append(self.telegram)
@@ -130,7 +132,7 @@ class NotifierDispatcher:
             if wh.config.enabled and wh.matches_events(events, level=level):
                 sinks.append(wh)
 
-        for sink in sinks:
+        def _send_one(sink: BaseNotifier) -> None:
             try:
                 sink.send_alert(
                     title=title,
@@ -144,10 +146,114 @@ class NotifierDispatcher:
                     "Notification sink %s failed: %s", type(sink).__name__, exc
                 )
 
+        if len(sinks) == 1:
+            _send_one(sinks[0])
+        elif len(sinks) > 1:
+            with ThreadPoolExecutor(
+                max_workers=min(len(sinks), 8), thread_name_prefix="ospf-alert"
+            ) as pool:
+                futures = [pool.submit(_send_one, sink) for sink in sinks]
+                for fut in futures:
+                    fut.result()
+
     def export_events(self, events: Sequence[TopologyEvent]) -> None:
-        """Push accepted ``TopologyEvent`` items to Loki, Zabbix Trapper, and JSONL logs."""
+        """Push accepted ``TopologyEvent`` items to Loki, Zabbix Trapper, and JSONL logs concurrently."""
         if not events:
             return
+        active: list[tuple[str, Any]] = [
+            (name, exporter)
+            for name, exporter in (
+                ("loki", self.loki),
+                ("zabbix", self.zabbix),
+                ("event_log", self.event_log),
+            )
+            if exporter is not None and exporter.config.enabled
+        ]
+
+        def _export_one(name: str, exporter: Any) -> None:
+            try:
+                exporter.export_events(events)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Exporter %s failed: %s", name, exc)
+
+        if len(active) == 1:
+            _export_one(*active[0])
+        elif len(active) > 1:
+            with ThreadPoolExecutor(
+                max_workers=min(len(active), 4), thread_name_prefix="ospf-export"
+            ) as pool:
+                futures = [
+                    pool.submit(_export_one, name, exporter)
+                    for name, exporter in active
+                ]
+                for fut in futures:
+                    fut.result()
+
+    def test_all_sinks(self) -> list[tuple[str, bool, str]]:
+        """Send a test alert or synthetic event to every enabled sink without short-circuiting."""
+        results: list[tuple[str, bool, str]] = []
+        if self.telegram is not None and self.telegram.config.enabled:
+            if not self.telegram.config.bot_token or not self.telegram.config.chat_id:
+                results.append(("telegram", False, "missing bot_token or chat_id"))
+            else:
+                sev = (
+                    self.telegram.config.min_severity
+                    if self.telegram.config.min_severity
+                    in ("info", "warning", "critical")
+                    else "warning"
+                )
+                try:
+                    ok = bool(
+                        self.telegram.send_alert(
+                            title="Manual Test Alert",
+                            message="Alerting pipeline test triggered manually via --test-alerts.",
+                            level=sev,
+                            metadata={
+                                "target": "Manual CLI",
+                                "footer": "Status: Operational",
+                            },
+                        )
+                    )
+                    results.append(("telegram", ok, "delivered" if ok else "failed"))
+                except Exception as exc:  # noqa: BLE001
+                    results.append(("telegram", False, str(exc)))
+
+        for wh in self.webhooks:
+            if not wh.config.enabled:
+                continue
+            label = f"webhook:{wh.config.name}"
+            sev = (
+                wh.config.min_severity
+                if wh.config.min_severity in ("info", "warning", "critical")
+                else "warning"
+            )
+            try:
+                ok = bool(
+                    wh.send_alert(
+                        title="Manual Test Alert",
+                        message="Alerting pipeline test triggered manually via --test-alerts.",
+                        level=sev,
+                        metadata={"target": "Manual CLI"},
+                    )
+                )
+                results.append((label, ok, "delivered" if ok else "failed"))
+            except Exception as exc:  # noqa: BLE001
+                results.append((label, False, str(exc)))
+
+        test_event = TopologyEvent(
+            event_id="test-alert:1",
+            run_id="test-alert",
+            timestamp=datetime.now(UTC).isoformat(),
+            event_type="test_alert",
+            event_name="test",
+            object_status="ok",
+            severity="info",
+            object_id="ospf-topoviz",
+            detected_by="cli",
+            area="0.0.0.0",
+            summary="Manual test alert triggered via --test-alerts.",
+            details={"source": "--test-alerts"},
+        )
         for name, exporter in (
             ("loki", self.loki),
             ("zabbix", self.zabbix),
@@ -156,9 +262,12 @@ class NotifierDispatcher:
             if exporter is None or not exporter.config.enabled:
                 continue
             try:
-                exporter.export_events(events)
+                raw_ok = exporter.export_events([test_event])
+                ok = raw_ok > 0 if name == "event_log" else bool(raw_ok)
+                results.append((name, ok, "delivered" if ok else "failed"))
             except Exception as exc:  # noqa: BLE001
-                logger.warning("Exporter %s failed: %s", name, exc)
+                results.append((name, False, str(exc)))
+        return results
 
 
 def _finding_severity(finding: Any) -> str:

@@ -791,3 +791,80 @@ def test_test_telegram_flag_succeeds_when_min_severity_is_critical_and_sets_targ
     text = captured[0]["payload"]["text"]
     assert "Manual CLI" in text
     assert "Operational" in text
+
+
+def test_cli_test_alerts_tests_all_enabled_sinks_and_returns_exit_code(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    import json
+
+    import yaml
+
+    from src.notifier.loki import LokiExporter
+    from src.notifier.webhook import WebhookNotifier
+
+    for var in (
+        "TELEGRAM_ENABLED",
+        "TELEGRAM_BOT_TOKEN",
+        "TELEGRAM_CHAT_ID",
+        "OSPF_MONITOR_WEBHOOK_URL",
+        "OSPF_MONITOR_LOKI_URL",
+        "OSPF_MONITOR_LOKI_TOKEN",
+        "OSPF_MONITOR_LOKI_USERNAME",
+        "OSPF_MONITOR_LOKI_PASSWORD",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    # Sub-case A: no enabled sinks
+    cfg_off = tmp_path / "off.yaml"
+    cfg_off.write_text(yaml.safe_dump({"alerting": {"enabled": False}}))
+    assert cli.main(["--test-alerts", "--config", str(cfg_off)]) == cli.EXIT_ERROR
+    out_off = capsys.readouterr().out.lower()
+    assert "no alerting sinks" in out_off
+
+    # Sub-case B: all enabled sinks pass
+    events_log = tmp_path / "events.jsonl"
+    cfg_on = tmp_path / "on.yaml"
+    cfg_on.write_text(
+        yaml.safe_dump(
+            {
+                "alerting": {
+                    "enabled": True,
+                    "telegram": {
+                        "enabled": True,
+                        "bot_token": "123:TEST",
+                        "chat_id": "456",
+                    },
+                    "webhooks": [
+                        {
+                            "name": "noc",
+                            "enabled": True,
+                            "url": "https://hooks.example.test/noc",
+                        }
+                    ],
+                    "loki": {
+                        "enabled": True,
+                        "url": "http://loki.local/loki/api/v1/push",
+                    },
+                    "event_log": {"enabled": True, "path": str(events_log)},
+                }
+            }
+        )
+    )
+    monkeypatch.setattr(TelegramNotifier, "send_alert", lambda self, **kw: True)
+    monkeypatch.setattr(WebhookNotifier, "send_alert", lambda self, **kw: True)
+    monkeypatch.setattr(LokiExporter, "export_events", lambda self, evs: True)
+    assert cli.main(["--test-alerts", "--config", str(cfg_on)]) == cli.EXIT_OK
+    out_on = capsys.readouterr().out
+    for label in ("telegram", "webhook:noc", "loki", "event_log"):
+        assert f"[PASS] {label}" in out_on
+    lines = [json.loads(ln) for ln in events_log.read_text().splitlines()]
+    assert len(lines) == 1
+    assert lines[0]["event_type"] == "test_alert"
+
+    # Sub-case C: webhook fails while loki succeeds (no short-circuit)
+    monkeypatch.setattr(WebhookNotifier, "send_alert", lambda self, **kw: False)
+    assert cli.main(["--test-alerts", "--config", str(cfg_on)]) == cli.EXIT_ERROR
+    out_mixed = capsys.readouterr().out
+    assert "[FAIL] webhook:noc" in out_mixed
+    assert "[PASS] loki" in out_mixed
