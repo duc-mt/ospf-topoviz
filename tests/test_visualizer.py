@@ -688,8 +688,22 @@ def test_dot_labels_neutralize_html_like_injection_and_backslashes(tmp_path):
     assert "Area <area0>" in src
 
     if shutil.which("dot") is not None:
+        import xml.etree.ElementTree as ET
+
         svg_path = tmp_path / "out.svg"
         TopologyVisualizer(output_path=svg_path, options=opts).render(g, TopologyDiff())
         svg = svg_path.read_text(encoding="utf-8")
-        assert "javascript:" not in svg.lower()
         assert "xlink:href" not in svg.lower()
+        root = ET.fromstring(svg)
+        for elem in root.iter():
+            local_tag = elem.tag.rsplit("}", 1)[-1].lower()
+            assert local_tag not in ("a", "script", "table", "img")
+            for attr_name, attr_val in elem.attrib.items():
+                local_attr = attr_name.rsplit("}", 1)[-1].lower()
+                assert local_attr != "href"
+                assert "javascript:" not in attr_val.lower()
+        assert any(
+            evil_html in (elem.text or "")
+            for elem in root.iter()
+            if elem.tag.rsplit("}", 1)[-1].lower() == "text"
+        )
