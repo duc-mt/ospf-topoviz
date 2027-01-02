@@ -33,4 +33,6 @@ assert.strictEqual(filtered[0].object_id, '10.0.0.2');
 const idx = M.monFindRunIndex([{ run_id: 'r1' }, { run_id: 'r2' }, { run_id: 'r3' }], 'r2');
 assert.strictEqual(idx, 1);
 
+assert.ok(!html.includes(".setAttribute('title',"), 'SVG elements must use <title> child elements instead of title attributes');
+
 console.log('MONITORING_OK');

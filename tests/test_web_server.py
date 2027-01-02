@@ -938,3 +938,139 @@ def test_server_options_parses_and_validates_poll_cooldown(monkeypatch):
     monkeypatch.delenv("OSPF_MONITOR_POLL_COOLDOWN", raising=False)
     with pytest.raises(ConfigError):
         ServerOptions.from_settings({"server": {"poll_cooldown": -1}})
+
+
+def test_events_since_until_accepts_z_and_timezone_offsets(tmp_path):
+    import networkx as nx
+
+    site = Site(tmp_path)
+    g = nx.DiGraph()
+    g.add_node("10.0.0.1", type="router", areas=["0.0.0.0"])
+    site.app.history.record(
+        g,
+        TopologyDiff(
+            baseline_available=True,
+            added_nodes=[{"id": "10.0.0.2", "type": "router", "areas": ["0.0.0.0"]}],
+        ),
+        run_id="20261121T120000Z-00000001",
+        timestamp="2026-11-21T12:00:00+00:00",
+    )
+    site.app.history.record(
+        g,
+        TopologyDiff(
+            baseline_available=True,
+            added_nodes=[{"id": "10.0.0.3", "type": "router", "areas": ["0.0.0.0"]}],
+        ),
+        run_id="20261121T130000Z-00000002",
+        timestamp="2026-11-21T13:00:00+00:00",
+    )
+    qs = "since=2026-11-21T12:00:00Z&until=2026-11-21T14:30:00%2B02:00"
+    resp = site.app.handle("GET", f"/api/events?{qs}")
+    assert resp.status == 200
+    data = json.loads(resp.body)["data"]
+    assert data["total"] == 1
+    assert data["events"][0]["object_id"] == "10.0.0.2"
+
+    hresp = site.app.handle("GET", f"/api/events/histogram?bucket=1h&{qs}")
+    assert hresp.status == 200
+    series = json.loads(hresp.body)["data"]["series"]
+    assert len(series) == 1
+    assert series[0]["ts"] == "2026-11-21T12:00:00+00:00"
+    assert series[0]["total"] == 1
+
+
+def test_failed_poll_does_not_broadcast_topology_updated_sse(tmp_path):
+    import networkx as nx
+
+    from src import TrackerError
+    from src.graph_engine import HistoryStore
+
+    data_dir = tmp_path / "data"
+    g = nx.DiGraph()
+    g.add_node("10.0.0.1", type="router", areas=["0.0.0.0"])
+    store = HistoryStore(data_dir / "history" / "history.db")
+    store.record(
+        g,
+        TopologyDiff(),
+        run_id="20261121T100000Z-00000001",
+        timestamp="2026-11-21T10:00:00+00:00",
+    )
+
+    should_fail = {"flag": True}
+
+    def poll_fn() -> int:
+        if should_fail["flag"]:
+            raise TrackerError("ssh failed")
+        store.record(
+            g,
+            TopologyDiff(),
+            run_id="20261121T110000Z-00000002",
+            timestamp="2026-11-21T11:00:00+00:00",
+        )
+        return 0
+
+    site = Site(tmp_path, poll_fn=poll_fn, poll_cooldown=0.0)
+    q = site.app.broker.subscribe()
+    try:
+        assert site.app.handle("POST", "/api/poll").status == 202
+        site.app.coordinator.wait(5)
+        assert q.empty()
+
+        # Succeed once -> broadcasts run-2; then record out-of-band run-3 and fail next poll -> no broadcast
+        should_fail["flag"] = False
+        assert site.app.handle("POST", "/api/poll").status == 202
+        site.app.coordinator.wait(5)
+        msg = q.get(timeout=1.0)
+        assert "topology_updated" in msg and "20261121T110000Z-00000002" in msg
+
+        store.record(
+            g,
+            TopologyDiff(),
+            run_id="20261121T120000Z-00000003",
+            timestamp="2026-11-21T12:00:00+00:00",
+        )
+        should_fail["flag"] = True
+        assert site.app.handle("POST", "/api/poll").status == 202
+        site.app.coordinator.wait(5)
+        assert q.empty()
+    finally:
+        site.app.broker.unsubscribe(q)
+
+
+def test_event_broker_close_all_delivers_none_even_when_queue_is_full():
+    from src.web.server import EventBroker
+
+    broker = EventBroker(max_queue=2)
+    q = broker.subscribe()
+    broker.publish("topology_updated", {"run_id": "r1"})
+    broker.publish("topology_updated", {"run_id": "r2"})
+    assert q.full()
+    broker.close_all()
+    items = []
+    while not q.empty():
+        items.append(q.get_nowait())
+    assert None in items
+
+
+def test_non_ascii_digits_in_limit_return_400_and_non_get_events_stream_returns_405(
+    tmp_path,
+):
+    site = Site(tmp_path)
+    assert site.app.handle("GET", "/api/history?limit=%C2%B2").status == 400
+    assert site.app.handle("GET", "/api/events?limit=%C2%B2").status == 400
+
+    for verb in ("POST", "HEAD"):
+        resp = site.app.handle(verb, "/api/events/stream")
+        assert resp.status == 405
+        assert resp.headers.get("Allow") == "GET"
+
+
+def test_json_response_rejects_nan_and_infinity():
+    from http import HTTPStatus
+
+    from src.web.server import json_response
+
+    with pytest.raises(ValueError):
+        json_response(HTTPStatus.OK, {"x": float("nan")})
+    with pytest.raises(ValueError):
+        json_response(HTTPStatus.OK, {"x": float("inf")})

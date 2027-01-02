@@ -243,3 +243,16 @@ def test_monitoring_drawer_renders_histogram_and_filters_events(tmp_path):
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "MONITORING_OK" in proc.stdout
+
+
+def test_mon_jump_to_event_preserves_focus_after_async_scene_load(observed):
+    mj = observed["monJump"]
+    assert mj["focusPresent"] is True, mj
+    assert mj["target"] in (mj["focusNodes"] or [])
+
+
+def test_stale_search_dropdown_hides_and_does_not_crash_after_scrub(observed):
+    ss = observed["staleSearch"]
+    assert ss["resultsBeforeScrub"] is False
+    assert ss["resultsHiddenAfterScrub"] is True
+    assert ss["goToThrew"] is False

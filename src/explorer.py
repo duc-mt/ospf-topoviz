@@ -572,7 +572,9 @@ def build_scene(
 
 def render_html(scene: dict[str, Any]) -> str:
     """Fill the page template with ``scene`` (embedded as JSON, safe inside a ``<script>`` element)."""
-    payload = json.dumps(scene, ensure_ascii=False, separators=(",", ":"))
+    payload = json.dumps(
+        scene, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+    )
     payload = (
         payload.replace("<", "\\u003c")
         .replace("\u2028", "\\u2028")

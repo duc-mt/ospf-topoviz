@@ -94,23 +94,25 @@ def _parse_path_attributes(
     unreach_nlris: list[dict[str, Any]] = []
     ls_attrs: dict[str, Any] = {}
     pos = 0
-    while pos + 2 <= len(buf):
+    while pos < len(buf):
+        if pos + 2 > len(buf):
+            raise ValueError("truncated BGP path attribute header")
         flags = buf[pos]
         code = buf[pos + 1]
         pos += 2
         ext_len = bool(flags & 0x10)
         if ext_len:
             if pos + 2 > len(buf):
-                break
+                raise ValueError("truncated extended BGP path attribute length")
             length = struct.unpack_from(">H", buf, pos)[0]
             pos += 2
         else:
             if pos + 1 > len(buf):
-                break
+                raise ValueError("truncated BGP path attribute length")
             length = buf[pos]
             pos += 1
         if pos + length > len(buf):
-            break
+            raise ValueError("truncated BGP path attribute value")
         val = buf[pos : pos + length]
         pos += length
 
@@ -154,6 +156,7 @@ class BgpLsCollector:
         self._lock = threading.Lock()
         self._timer: threading.Timer | None = None
         self._peer_sockets: set[socket.socket] = set()
+        self._peer_threads: set[threading.Thread] = set()
         self._recv_timeout: float = 2.0
 
     @property
@@ -185,7 +188,7 @@ class BgpLsCollector:
         )
 
     def stop(self) -> None:
-        """Stop listener socket, close active peer sockets, and cancel pending emit timer."""
+        """Stop listener socket, close active peer sockets, join peer threads, and cancel pending emit timer."""
         self._stop_ev.set()
         with self._lock:
             if self._timer is not None:
@@ -193,6 +196,7 @@ class BgpLsCollector:
                 self._timer = None
             sockets = list(self._peer_sockets)
             self._peer_sockets.clear()
+            threads = list(self._peer_threads)
         for sock in sockets:
             with contextlib.suppress(OSError):
                 sock.shutdown(socket.SHUT_RDWR)
@@ -205,6 +209,9 @@ class BgpLsCollector:
         if self._accept_thread is not None:
             self._accept_thread.join(timeout=2.0)
             self._accept_thread = None
+        for t in threads:
+            if t is not threading.current_thread():
+                t.join(timeout=2.0)
 
     def schedule_emit(self) -> None:
         """Coalesce rapid initial or burst BGP-LS UPDATEs inside ``settle_seconds`` before emitting."""
@@ -281,6 +288,12 @@ class BgpLsCollector:
                 with contextlib.suppress(OSError):
                     conn.close()
                 continue
+            thread = threading.Thread(
+                target=self._handle_peer,
+                args=(conn, addr, expected_as),
+                name=f"bgpls-{addr[0]}:{addr[1]}",
+                daemon=True,
+            )
             with self._lock:
                 if len(self._peer_sockets) >= MAX_PEERS:
                     logger.warning(
@@ -292,12 +305,8 @@ class BgpLsCollector:
                         conn.close()
                     continue
                 self._peer_sockets.add(conn)
-            threading.Thread(
-                target=self._handle_peer,
-                args=(conn, addr, expected_as),
-                name=f"bgpls-{addr[0]}:{addr[1]}",
-                daemon=True,
-            ).start()
+                self._peer_threads.add(thread)
+            thread.start()
 
     def _handle_peer(
         self,
@@ -309,14 +318,28 @@ class BgpLsCollector:
         conn.settimeout(self._recv_timeout)
         rx_buf = bytearray()
         open_received = False
-        effective_hold = max(1.0, float(self.config.hold_time))
+        effective_hold = (
+            float(self.config.hold_time) if self.config.hold_time > 0 else 0.0
+        )
+        keepalive_interval = effective_hold / 3.0 if effective_hold > 0 else 0.0
         last_rx = time.monotonic()
+        last_tx = last_rx
         try:
             while not self._stop_ev.is_set():
+                if (
+                    open_received
+                    and keepalive_interval > 0
+                    and time.monotonic() - last_tx >= keepalive_interval
+                ):
+                    conn.sendall(encode_bgp_message(MSG_KEEPALIVE, b""))
+                    last_tx = time.monotonic()
                 try:
                     chunk = conn.recv(4096)
                 except TimeoutError:
-                    if time.monotonic() - last_rx > effective_hold:
+                    if (
+                        effective_hold > 0
+                        and time.monotonic() - last_rx > effective_hold
+                    ):
                         logger.warning(
                             "BGP-LS peer %s hold timer expired (%.1fs)",
                             peer_id,
@@ -370,11 +393,23 @@ class BgpLsCollector:
                             )
                             close_peer = True
                             break
-                        if peer_hold > 0:
+                        if peer_hold == 0:
+                            effective_hold = 0.0
+                        elif self.config.hold_time > 0:
                             effective_hold = float(
                                 min(self.config.hold_time, peer_hold)
-                                if self.config.hold_time > 0
-                                else peer_hold
+                            )
+                        else:
+                            effective_hold = float(peer_hold)
+                        keepalive_interval = (
+                            effective_hold / 3.0 if effective_hold > 0 else 0.0
+                        )
+                        if keepalive_interval > 0:
+                            conn.settimeout(
+                                min(
+                                    self._recv_timeout,
+                                    max(0.05, keepalive_interval / 2.0),
+                                )
                             )
                         open_received = True
                         conn.sendall(
@@ -385,8 +420,10 @@ class BgpLsCollector:
                             )
                         )
                         conn.sendall(encode_bgp_message(MSG_KEEPALIVE, b""))
+                        last_tx = time.monotonic()
                     elif msg_type == MSG_KEEPALIVE:
                         conn.sendall(encode_bgp_message(MSG_KEEPALIVE, b""))
+                        last_tx = time.monotonic()
                     elif msg_type == MSG_UPDATE:
                         if not open_received:
                             close_peer = True
@@ -403,6 +440,7 @@ class BgpLsCollector:
         finally:
             with self._lock:
                 self._peer_sockets.discard(conn)
+                self._peer_threads.discard(threading.current_thread())
                 removed = self.state.remove_peer(peer_id)
             with contextlib.suppress(OSError):
                 conn.close()
@@ -420,7 +458,11 @@ class BgpLsCollector:
         if attr_pos + 2 + attrs_len > len(payload):
             return
         attrs_bytes = payload[attr_pos + 2 : attr_pos + 2 + attrs_len]
-        reach_nlris, unreach_nlris, ls_attrs = _parse_path_attributes(attrs_bytes)
+        try:
+            reach_nlris, unreach_nlris, ls_attrs = _parse_path_attributes(attrs_bytes)
+        except ValueError as exc:
+            logger.warning("Dropping malformed BGP-LS UPDATE from %s: %s", peer, exc)
+            return
         changed = False
         with self._lock:
             for nlri in reach_nlris:
@@ -439,6 +481,7 @@ def render_bgpls_router_configs(
 ) -> str:
     """Return copy-paste BGP-LS distribution configuration snippets for major vendors."""
     pas = peer_as or local_as
+    junos_type = "internal" if pas == local_as else "external"
     return f"""# ======================== OSPF TopoViz BGP-LS Configuration ========================
 # Collector: {collector_ip} (TCP/179, AFI 16388 / SAFI 71) | AS {local_as}
 
@@ -483,7 +526,7 @@ router bgp {pas}
 
 # --- Juniper Junos ---
 set protocols ospf traffic-engineering
-set protocols bgp group OSPF-TOPOVIZ type internal
+set protocols bgp group OSPF-TOPOVIZ type {junos_type}
 set protocols bgp group OSPF-TOPOVIZ local-as {pas}
 set protocols bgp group OSPF-TOPOVIZ family traffic-engineering unicast
 set protocols bgp group OSPF-TOPOVIZ neighbor {collector_ip} peer-as {local_as}

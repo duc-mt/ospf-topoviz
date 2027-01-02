@@ -175,6 +175,33 @@ const input = (w, el, value) => { el.value = String(value); el.dispatchEvent(new
       afterLatestNodes: count(w).svgNodes,
       afterLatestLabel: count(w).label,
     };
+
+    // 14. M7: monJumpToEvent must wait for async histGo scene load before focusing
+    dom = open('http://localhost:8080/', healthy({ delay: { [oldest]: 100 } })); w = dom.window; await wait(100);
+    const jumpTarget = fixture.scenes[oldest].nodes[0].id;
+    w.__explorer.monitoring.jump({ run_id: oldest, detected_by: jumpTarget, object_id: jumpTarget, summary: 'Jump test' });
+    await wait(350);
+    const f14 = w.__explorer.state.focus;
+    out.monJump = {
+      focusPresent: !!(f14 && f14.nodes && f14.nodes.includes(jumpTarget)),
+      focusNodes: f14 ? f14.nodes : null,
+      target: jumpTarget,
+      svgNodes: count(w).svgNodes,
+    };
+
+    // 15. M7: stale search dropdown after history scrub must hide and never crash
+    dom = open('http://localhost:8080/', healthy()); w = dom.window; await wait(100);
+    const oldestIds = new Set(fixture.scenes[oldest].nodes.map(n => n.id));
+    const removedId = Object.keys(w.__explorer.nodes).find(id => !oldestIds.has(id));
+    const qInput = w.document.getElementById('q');
+    qInput.value = removedId;
+    qInput.dispatchEvent(new w.Event('input', { bubbles: true }));
+    const resultsBeforeScrub = w.document.getElementById('search-results').classList.contains('hidden');
+    input(w, w.document.getElementById('h-slider'), 0); await wait(350);
+    const resultsHiddenAfterScrub = w.document.getElementById('search-results').classList.contains('hidden');
+    let goToThrew = false;
+    try { w.__explorer.goTo(removedId); } catch (e) { goToThrew = String(e); }
+    out.staleSearch = { removedId, resultsBeforeScrub, resultsHiddenAfterScrub, goToThrew };
   }
 
   out.errors = errors;

@@ -390,3 +390,74 @@ def test_loki_build_payload_sorts_stream_values_ascending() -> None:
     assert len(payload["streams"]) == 1
     vals = payload["streams"][0]["values"]
     assert int(vals[0][0]) < int(vals[1][0])
+
+
+def test_event_histogram_aggregates_in_sqlite_group_by_with_mixed_tz(tmp_path) -> None:
+    import sqlite3
+
+    store = HistoryStore(tmp_path / "history.db", max_runs=50)
+    g = nx.DiGraph()
+    g.add_node("10.0.0.1", type="router", areas=["0.0.0.0"])
+    store.record(
+        g,
+        TopologyDiff(
+            baseline_available=True,
+            added_nodes=[{"id": "10.0.0.2", "type": "router", "areas": ["0.0.0.0"]}],
+        ),
+        run_id="20261121T100000Z-00000001",
+        timestamp="2026-11-21T10:14:00+00:00",
+    )
+    with sqlite3.connect(store.path) as conn:
+        for idx, (ts, status, sev) in enumerate(
+            [
+                ("2026-11-21T10:16:00Z", "down", "critical"),
+                ("2026-11-21T12:20:00+02:00", "changed", "warning"),
+                ("not-a-timestamp", "down", "critical"),
+            ],
+            start=2,
+        ):
+            conn.execute(
+                "INSERT INTO events (event_id, run_id, timestamp, event_type, event_name, "
+                "object_status, severity, object_id, detected_by, area, summary, details_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    f"ev-{idx}",
+                    "20261121T100000Z-00000001",
+                    ts,
+                    "link_down",
+                    "OSPF_LINK_DOWN",
+                    status,
+                    sev,
+                    f"obj-{idx}",
+                    "10.0.0.1",
+                    "0.0.0.0",
+                    "test",
+                    "{}",
+                ),
+            )
+        conn.commit()
+
+    seen_sql: list[str] = []
+    orig_select = store._select
+
+    def spy_select(sql: str, params: tuple = ()):
+        seen_sql.append(sql)
+        return orig_select(sql, params)
+
+    store._select = spy_select  # type: ignore[method-assign]
+
+    h15 = store.event_histogram(bucket="15m")
+    assert any("GROUP BY" in s.upper() for s in seen_sql)
+    assert [b["ts"] for b in h15] == [
+        "2026-11-21T10:00:00+00:00",
+        "2026-11-21T10:15:00+00:00",
+    ]
+    assert h15[0]["total"] == 1 and h15[0]["up"] == 1
+    assert h15[1]["total"] == 2 and h15[1]["down"] == 1 and h15[1]["changed"] == 1
+    assert h15[1]["critical"] == 1
+
+    h1h = store.event_histogram(bucket="1h")
+    assert len(h1h) == 1 and h1h[0]["total"] == 3
+    h1d = store.event_histogram(bucket="1d")
+    assert len(h1d) == 1 and h1d[0]["ts"] == "2026-11-21T00:00:00+00:00"
+    assert h1d[0]["total"] == 3

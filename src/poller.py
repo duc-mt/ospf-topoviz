@@ -304,10 +304,15 @@ class DevicePoller(BasePoller):
             self._auth_timeout = int(device.get("auth_timeout", 20))
             self._banner_timeout = int(device.get("banner_timeout", 20))
             self._read_timeout = int(device.get("read_timeout", 120))
+            self._keepalive = int(device.get("keepalive", 30))
         except (TypeError, ValueError) as exc:
             raise ConfigError(
                 f"{self.config_path}: numeric device settings must be integers ({exc!r})"
             ) from exc
+        if self._keepalive < 0:
+            raise ConfigError(
+                f"{self.config_path}: device.keepalive must not be negative"
+            )
 
         self.name = str(device.get("name") or device["host"])
         self.host = str(device["host"])
@@ -406,6 +411,7 @@ class DevicePoller(BasePoller):
             "conn_timeout": self._conn_timeout,
             "auth_timeout": self._auth_timeout,
             "banner_timeout": self._banner_timeout,
+            "keepalive": self._keepalive,
         }
 
     # ----------------------------------------------------------------- polling
@@ -420,7 +426,12 @@ class DevicePoller(BasePoller):
         try:
             with ConnectHandler(**self._connection_params()) as conn:
                 if self._secret and not conn.check_enable_mode():
-                    conn.enable()
+                    try:
+                        conn.enable()
+                    except ValueError as exc:
+                        raise PollerAuthError(
+                            f"Enable authentication failed for {self.host}: {_first_line(exc)}"
+                        ) from exc
                 router = self._run(conn, "router")
                 # No Type 2 LSAs is legitimate (e.g. only point-to-point links).
                 network = self._run(conn, "network", allow_empty=True)
@@ -699,6 +710,7 @@ class MultiDevicePoller:
         concurrency: int = 5,
         ingest: Callable[[Any, RawLSDB], Any] | None = None,
         require_all: bool = False,
+        seed_timeout: float | None = None,
     ) -> None:
         """
         Args:
@@ -708,6 +720,7 @@ class MultiDevicePoller:
             concurrency: Parallel SSH sessions in merge mode.
             ingest: Optional ``(poller, raw) -> parsed`` callback; its result lands in ``SeedResult.parsed``.
             require_all: Merge mode: the caller should abort if any seed fails (kept here for the caller).
+            seed_timeout: Optional wall-clock timeout in seconds for parallel merge polling.
 
         Raises:
             ConfigError: If there is no seed, the mode is unknown or ``concurrency`` is below 1.
@@ -725,6 +738,7 @@ class MultiDevicePoller:
         self.concurrency = concurrency
         self.ingest = ingest
         self.require_all = require_all
+        self.seed_timeout = seed_timeout
 
     @classmethod
     def from_settings(
@@ -786,11 +800,47 @@ class MultiDevicePoller:
 
     def _poll_merge(self, results: list[SeedResult]) -> None:
         workers = max(1, min(self.concurrency, len(self.pollers)))
-        with concurrent.futures.ThreadPoolExecutor(
+        if self.seed_timeout is not None:
+            effective_timeout = max(0.01, float(self.seed_timeout))
+        else:
+            effective_timeout = float(
+                max(
+                    (
+                        getattr(p, "_conn_timeout", 15)
+                        + getattr(p, "_auth_timeout", 20)
+                        + getattr(p, "_read_timeout", 120) * 4
+                        for p in self.pollers
+                    ),
+                    default=300.0,
+                )
+            )
+        pool = concurrent.futures.ThreadPoolExecutor(
             max_workers=workers, thread_name_prefix="seed"
-        ) as pool:
+        )
+        timed_out = False
+        started = time.monotonic()
+        deadline = started + effective_timeout
+        outcomes: list[tuple[RawLSDB | None, Exception | None, float]] = []
+        try:
             futures = [pool.submit(self._attempt, p) for p in self.pollers]
-            outcomes = [f.result() for f in futures]  # _attempt never raises
+            for poller, fut in zip(self.pollers, futures):
+                remaining = max(0.0, deadline - time.monotonic())
+                try:
+                    outcomes.append(fut.result(timeout=remaining))
+                except concurrent.futures.TimeoutError:
+                    timed_out = True
+                    fut.cancel()
+                    outcomes.append(
+                        (
+                            None,
+                            PollerTimeoutError(
+                                f"Timed out polling {poller.host} after {effective_timeout:.1f}s"
+                            ),
+                            time.monotonic() - started,
+                        )
+                    )
+        finally:
+            pool.shutdown(wait=not timed_out, cancel_futures=True)
         for poller, result, (raw, error, duration) in zip(
             self.pollers, results, outcomes
         ):

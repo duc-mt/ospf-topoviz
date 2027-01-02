@@ -13,7 +13,16 @@
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 VENV_DIR="$ROOT_DIR/.venv"
-VENV_PYTHON="$VENV_DIR/bin/python"
+
+find_venv_python() {
+    if [ -x "$VENV_DIR/bin/python" ]; then
+        printf '%s\n' "$VENV_DIR/bin/python"
+    elif [ -x "$VENV_DIR/Scripts/python.exe" ]; then
+        printf '%s\n' "$VENV_DIR/Scripts/python.exe"
+    fi
+}
+
+VENV_PYTHON="$(find_venv_python)"
 
 # 1. Initialize config/settings.yaml and .env from examples if missing
 if [ ! -f "$ROOT_DIR/config/settings.yaml" ] && [ -f "$ROOT_DIR/config/settings.yaml.example" ]; then
@@ -37,7 +46,7 @@ if [ -f "$ROOT_DIR/.env" ]; then
 fi
 
 # 3. Check and bootstrap virtual environment if missing
-if [ ! -f "$VENV_PYTHON" ]; then
+if [ -z "$VENV_PYTHON" ]; then
     echo "Virtual environment not found in .venv. Initializing..."
 
     PYTHON_CMD=""
@@ -50,16 +59,21 @@ if [ ! -f "$VENV_PYTHON" ]; then
         exit 1
     fi
 
-    "$PYTHON_CMD" -m venv "$VENV_DIR"
+    "$PYTHON_CMD" -m venv "$VENV_DIR" || exit 1
+    VENV_PYTHON="$(find_venv_python)"
+    if [ -z "$VENV_PYTHON" ]; then
+        echo "Error: Virtual environment Python executable not found in $VENV_DIR."
+        exit 1
+    fi
 
     if [ -f "$ROOT_DIR/requirements.lock" ]; then
         echo "Installing locked dependencies..."
-        "$VENV_DIR/bin/pip" install --quiet -r "$ROOT_DIR/requirements.lock"
+        "$VENV_PYTHON" -m pip install --quiet -r "$ROOT_DIR/requirements.lock" || exit 1
     elif [ -f "$ROOT_DIR/requirements.txt" ]; then
         echo "Installing dependencies from requirements.txt..."
-        "$VENV_DIR/bin/pip" install --quiet -r "$ROOT_DIR/requirements.txt"
+        "$VENV_PYTHON" -m pip install --quiet -r "$ROOT_DIR/requirements.txt" || exit 1
     fi
 fi
 
-# 3. Execute main.py with virtual environment python forwarding all arguments
+# 4. Execute main.py with virtual environment python forwarding all arguments
 exec "$VENV_PYTHON" "$ROOT_DIR/main.py" "$@"

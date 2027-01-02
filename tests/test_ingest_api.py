@@ -568,3 +568,35 @@ def test_lsdb_from_payload_rejects_malformed_items_with_400(tmp_path) -> None:
             headers={"Content-Type": "application/json"},
         )
         assert resp.status == 400
+
+
+def test_debounced_ingest_retries_instead_of_dropping_when_poll_lock_is_held(
+    tmp_path,
+) -> None:
+    import time
+
+    from src.graph_engine import GraphEngine
+    from src.poller import PollLock
+    from src.realtime.ingest import IngestCoordinator, lsdb_from_payload
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    engine = GraphEngine(data_dir)
+    coord = IngestCoordinator(
+        data_dir,
+        engine,
+        debounce_seconds=0.05,
+        lock_timeout=0.1,
+        retry_delay=0.05,
+        max_busy_retries=20,
+    )
+    lsdb, details, meta = lsdb_from_payload(_sample_ingest_payload(metric=15))
+
+    with PollLock(data_dir / ".poll.lock"):
+        res = coord.submit_lsdb(lsdb, details, meta)
+        assert res["queued"] is True
+        time.sleep(0.25)  # longer than debounce_seconds + lock_timeout
+
+    assert coord.wait(timeout=3.0)
+    assert engine.current_path.exists()
+    assert engine.history is not None and engine.history.count() == 1
