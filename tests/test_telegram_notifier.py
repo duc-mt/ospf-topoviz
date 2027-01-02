@@ -450,3 +450,22 @@ def test_empty_env_var_does_not_clobber_yaml_config(
     assert cfg.bot_token == "123:YAML"
     assert cfg.proxy == "http://proxy:8080"
     assert cfg.min_severity == "critical"
+
+
+def test_multipart_encodes_lowercase_booleans_and_escapes_filename() -> None:
+    notifier = TelegramNotifier(
+        TelegramConfig(enabled=True, bot_token="123:ABC", chat_id="123")
+    )
+    body, _ctype = notifier._encode_multipart(
+        {"chat_id": "123", "disable_notification": False, "flag_on": True},
+        "photo",
+        'topo"bad\r\nX-Inject: 1\\img.png',
+        b"PNG",
+        "image/png",
+    )
+    assert b"\r\nfalse\r\n" in body
+    assert b"\r\ntrue\r\n" in body
+    assert b"\r\nFalse\r\n" not in body
+    assert b"\r\nTrue\r\n" not in body
+    assert b"\r\nX-Inject:" not in body
+    assert b'filename="topo\\"badX-Inject: 1\\\\img.png"' in body
