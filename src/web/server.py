@@ -69,6 +69,7 @@ from src.visualizer import TopologyVisualizer, VisualOptions
 logger = logging.getLogger("ospf_tracker.web")
 
 __all__ = [
+    "BrokerCapacityError",
     "EventBroker",
     "PollCoordinator",
     "PollScheduler",
@@ -84,12 +85,32 @@ MAX_HISTORY_LIMIT = 500
 DEFAULT_EVENT_LIMIT = 100
 SSE_KEEPALIVE_SECONDS = 15.0
 MAX_INGEST_BYTES = 16 * 1024 * 1024
+MAX_POLL_BYTES = 64 * 1024
+REQUEST_TIMEOUT_SECONDS = 30.0
+DEFAULT_MAX_SSE_SUBSCRIBERS = 64
+HTML_CSP = (
+    "default-src 'none'; "
+    "script-src 'unsafe-inline'; "
+    "style-src 'unsafe-inline'; "
+    "connect-src 'self'; "
+    "img-src 'self' data: blob:; "
+    "font-src 'self' data:; "
+    "base-uri 'none'; "
+    "form-action 'none'; "
+    "frame-ancestors 'none'; "
+    "object-src 'none'"
+)
+API_CSP = "default-src 'none'; frame-ancestors 'none'"
 #: How many findings ``/api/status`` lists.
 STATUS_FINDINGS = 20
 #: Past scenes kept in memory (a run never changes once recorded, so they can be reused as is).
 SCENE_CACHE_SIZE = 24
 #: A router ID or a prefix is at most this long (an IPv6 network with a prefix length is 43 characters).
 MAX_TEXT = 64
+
+
+class BrokerCapacityError(RuntimeError):
+    """Raised when the SSE event broker reaches its subscriber cap."""
 
 
 class ApiError(Exception):
@@ -147,8 +168,13 @@ def json_response(
 class EventBroker:
     """Thread-safe fan-out hub delivering Server-Sent Events (SSE) to active HTTP clients."""
 
-    def __init__(self, max_queue: int = 128) -> None:
+    def __init__(
+        self,
+        max_queue: int = 128,
+        max_subscribers: int = DEFAULT_MAX_SSE_SUBSCRIBERS,
+    ) -> None:
         self._max_queue = max_queue
+        self._max_subscribers = max(1, int(max_subscribers))
         self._lock = threading.Lock()
         self._closed = False
         self._subscribers: set[queue.Queue[str | None]] = set()
@@ -160,6 +186,8 @@ class EventBroker:
             if self._closed:
                 with contextlib.suppress(queue.Full):
                     q.put_nowait(None)
+            elif len(self._subscribers) >= self._max_subscribers:
+                raise BrokerCapacityError("too many SSE subscribers")
             else:
                 self._subscribers.add(q)
         return q
@@ -522,7 +550,9 @@ class WebApp:
             return self._error(exc.status, exc.message, path)
         except GraphEngineError as exc:
             logger.warning("%s %s: %s", method, path, exc)
-            return self._error(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc), path)
+            return self._error(
+                HTTPStatus.INTERNAL_SERVER_ERROR, "topology store error", path
+            )
         except Exception:
             logger.exception("Unhandled error in %s %s", method, path)
             return self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "internal error", path)
@@ -600,15 +630,21 @@ class WebApp:
             except FileNotFoundError:
                 use_dynamic = True
             except OSError as exc:
+                logger.warning(
+                    "Cannot stat explorer page %s: %s", self.output_html, exc
+                )
                 raise ApiError(
                     HTTPStatus.INTERNAL_SERVER_ERROR,
-                    f"cannot read the explorer page: {exc}",
+                    "cannot read the explorer page",
                 ) from exc
             else:
-                try:
-                    db_mtime_ns = self.history.path.stat().st_mtime_ns
-                except OSError:
-                    db_mtime_ns = 0
+                db_mtime_ns = 0
+                for candidate in (
+                    self.history.path,
+                    self.history.path.parent / f"{self.history.path.name}-wal",
+                ):
+                    with contextlib.suppress(OSError):
+                        db_mtime_ns = max(db_mtime_ns, candidate.stat().st_mtime_ns)
                 if db_mtime_ns > html_stat.st_mtime_ns:
                     use_dynamic = True
                 else:
@@ -640,9 +676,10 @@ class WebApp:
                 "no topology has been drawn yet: start a poll (POST /api/poll) or run main.py once",
             ) from None
         except OSError as exc:
+            logger.warning("Cannot read explorer page %s: %s", self.output_html, exc)
             raise ApiError(
                 HTTPStatus.INTERNAL_SERVER_ERROR,
-                f"cannot read the explorer page: {exc}",
+                "cannot read the explorer page",
             ) from exc
         return Response(
             HTTPStatus.OK,
@@ -915,14 +952,13 @@ class WebApp:
                     f"cross-origin {action} requests are not allowed",
                 )
 
-    def _ingest_lsdb(
-        self, body: bytes, headers: dict[str, str], client_host: str
-    ) -> Response:
+    def _validate_ingest_headers(
+        self, lower_headers: dict[str, str], client_host: str
+    ) -> None:
         if not self.ingest_enabled:
             raise ApiError(
                 HTTPStatus.FORBIDDEN, "LSDB push ingest is disabled in settings"
             )
-        lower_headers = {k.lower(): v for k, v in headers.items()}
         if not self.ingest.verify_token(
             lower_headers.get("authorization"), remote_host=client_host
         ):
@@ -939,6 +975,41 @@ class WebApp:
                 HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
                 "Content-Type must be application/json",
             )
+
+    def preflight_post(
+        self, path: str, headers: dict[str, str], client_host: str
+    ) -> tuple[Response | None, int]:
+        """Validate POST route, auth, CSRF, and Content-Type before reading the request body."""
+        lower_headers = {k.lower(): v for k, v in headers.items()}
+        if path == "/api/ingest/lsdb":
+            try:
+                self._validate_ingest_headers(lower_headers, client_host)
+            except ApiError as exc:
+                return self._error(exc.status, exc.message, path), 0
+            return None, MAX_INGEST_BYTES
+        if path == "/api/poll":
+            try:
+                self._check_same_origin(lower_headers, action="poll")
+                if not self.coordinator.configured:
+                    raise ApiError(
+                        HTTPStatus.NOT_IMPLEMENTED,
+                        "this server was started without a poller",
+                    )
+            except ApiError as exc:
+                return self._error(exc.status, exc.message, path), 0
+            return None, MAX_POLL_BYTES
+        return (
+            self.handle(
+                "POST", path, body=b"", headers=headers, client_host=client_host
+            ),
+            0,
+        )
+
+    def _ingest_lsdb(
+        self, body: bytes, headers: dict[str, str], client_host: str
+    ) -> Response:
+        lower_headers = {k.lower(): v for k, v in headers.items()}
+        self._validate_ingest_headers(lower_headers, client_host)
         if not body:
             raise ApiError(HTTPStatus.BAD_REQUEST, "empty JSON body")
         try:
@@ -985,6 +1056,26 @@ class WebApp:
 class _Handler(BaseHTTPRequestHandler):
     server_version = f"ospf-topoviz/{__version__}"
     sys_version = ""
+    timeout = REQUEST_TIMEOUT_SECONDS
+
+    def _send_response(self, response: Response) -> None:
+        csp = HTML_CSP if response.content_type.startswith("text/html") else API_CSP
+        cache_control = response.headers.get("Cache-Control", "no-store")
+        self.send_response(response.status)
+        self.send_header("Content-Type", response.content_type)
+        self.send_header("Content-Length", str(len(response.body)))
+        self.send_header("Cache-Control", cache_control)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy", csp)
+        for name, value in response.headers.items():
+            if name.lower() == "cache-control":
+                continue
+            self.send_header(name, value)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(response.body)
 
     def _serve(self) -> None:
         app: WebApp = self.server.app  # type: ignore[attr-defined]
@@ -992,27 +1083,53 @@ class _Handler(BaseHTTPRequestHandler):
         if self.command == "GET" and split.path == "/api/events/stream":
             self._serve_sse(app, parse_qs(split.query, keep_blank_values=True))
             return
-        body = b""
-        if self.command == "POST":
-            try:
-                clen = int(self.headers.get("Content-Length") or "0")
-            except ValueError:
-                clen = 0
-            if clen > MAX_INGEST_BYTES:
-                err = json_response(
-                    HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
-                    {"status": "error", "error": "request body exceeds 16 MiB limit"},
-                )
-                self.send_response(err.status)
-                self.send_header("Content-Type", err.content_type)
-                self.send_header("Content-Length", str(len(err.body)))
-                self.end_headers()
-                self.wfile.write(err.body)
-                return
-            if clen > 0:
-                body = self.rfile.read(clen)
         headers = dict(self.headers.items())
         client_host = self.client_address[0] if self.client_address else ""
+        body = b""
+        if self.command == "POST":
+            early_resp, max_bytes = app.preflight_post(split.path, headers, client_host)
+            if early_resp is not None:
+                self.close_connection = True
+                self._send_response(early_resp)
+                return
+            raw_clen = self.headers.get("Content-Length")
+            clen = 0
+            if raw_clen is not None:
+                raw_clen = raw_clen.strip()
+                if not _is_ascii_digits(raw_clen):
+                    self.close_connection = True
+                    self._send_response(
+                        app._error(
+                            HTTPStatus.BAD_REQUEST,
+                            "invalid Content-Length",
+                            split.path,
+                        )
+                    )
+                    return
+                clen = int(raw_clen)
+            if clen > max_bytes:
+                self.close_connection = True
+                self._send_response(
+                    app._error(
+                        HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                        "request body exceeds limit",
+                        split.path,
+                    )
+                )
+                return
+            if clen > 0:
+                try:
+                    body = self.rfile.read(clen)
+                except TimeoutError:
+                    self.close_connection = True
+                    self._send_response(
+                        app._error(
+                            HTTPStatus.REQUEST_TIMEOUT,
+                            "request body timed out",
+                            split.path,
+                        )
+                    )
+                    return
         response = app.handle(
             self.command,
             self.path,
@@ -1020,33 +1137,34 @@ class _Handler(BaseHTTPRequestHandler):
             headers=headers,
             client_host=client_host,
         )
-        self.send_response(response.status)
-        self.send_header("Content-Type", response.content_type)
-        self.send_header("Content-Length", str(len(response.body)))
-        self.send_header(
-            "Cache-Control", response.headers.pop("Cache-Control", "no-store")
-        )
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Referrer-Policy", "no-referrer")
-        for name, value in response.headers.items():
-            self.send_header(name, value)
-        self.end_headers()
-        if self.command != "HEAD":
-            self.wfile.write(response.body)
+        self._send_response(response)
 
     def _serve_sse(self, app: WebApp, query: dict[str, list[str]]) -> None:
         max_events: int | None = None
         if "max_events" in query and _is_ascii_digits(query["max_events"][0]):
             max_events = max(1, int(query["max_events"][0]))
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "close")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.end_headers()
-        q = app.broker.subscribe()
-        sent = 0
         try:
+            q = app.broker.subscribe()
+        except BrokerCapacityError:
+            self._send_response(
+                app._error(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    "too many live event stream subscribers",
+                    "/api/events/stream",
+                )
+            )
+            return
+        try:
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Content-Security-Policy", API_CSP)
+            self.end_headers()
+            sent = 0
             self.wfile.write(b": connected\n\n")
             self.wfile.flush()
             while max_events is None or sent < max_events:

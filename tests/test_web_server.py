@@ -1074,3 +1074,190 @@ def test_json_response_rejects_nan_and_infinity():
         json_response(HTTPStatus.OK, {"x": float("nan")})
     with pytest.raises(ValueError):
         json_response(HTTPStatus.OK, {"x": float("inf")})
+
+
+def test_security_headers_csp_and_frame_options_on_html_api_error_and_sse(live):
+    live.page.parent.mkdir(parents=True)
+    live.page.write_text("<html>topology</html>", encoding="utf-8")
+
+    status, headers, _body = live.request("GET", "/")
+    assert status == 200
+    assert headers["X-Frame-Options"] == "DENY"
+    assert headers["X-Content-Type-Options"] == "nosniff"
+    assert headers["Referrer-Policy"] == "no-referrer"
+    html_csp = headers["Content-Security-Policy"]
+    assert "frame-ancestors 'none'" in html_csp
+    assert "script-src 'unsafe-inline'" in html_csp
+    assert "connect-src 'self'" in html_csp
+    assert "object-src 'none'" in html_csp
+
+    for method, path, want_status in (
+        ("GET", "/api/status", 200),
+        ("GET", "/nope", 404),
+        ("POST", "/api/status", 405),
+    ):
+        st, hdrs, _b = live.request(method, path)
+        assert st == want_status
+        assert hdrs["X-Frame-Options"] == "DENY"
+        csp = hdrs["Content-Security-Policy"]
+        assert "default-src 'none'" in csp
+        assert "frame-ancestors 'none'" in csp
+
+    pub = threading.Timer(
+        0.05,
+        lambda: live.server.app.broker.publish("topology_updated", {"run_id": "r1"}),
+    )
+    pub.start()
+    try:
+        st, hdrs, _b = live.request("GET", "/api/events/stream?max_events=1")
+    finally:
+        pub.cancel()
+    assert st == 200
+    assert hdrs["X-Frame-Options"] == "DENY"
+    assert hdrs["Referrer-Policy"] == "no-referrer"
+    assert "default-src 'none'" in hdrs["Content-Security-Policy"]
+    assert "frame-ancestors 'none'" in hdrs["Content-Security-Policy"]
+
+
+def test_server_500_errors_do_not_leak_filesystem_paths(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from src.graph_engine import GraphEngineError
+
+    site = Site(tmp_path)
+    secret_db = tmp_path / "secret" / "history.db"
+    monkeypatch.setattr(
+        site.app,
+        "current_graph",
+        lambda: (_ for _ in ()).throw(GraphEngineError(f"Could not open {secret_db}")),
+    )
+    st, body = site.call("GET", "/api/status")
+    assert st == 500
+    text = json.dumps(body)
+    assert str(tmp_path) not in text
+    assert "history.db" not in text
+
+    secret_html = tmp_path / "secret" / "topology.html"
+    site.app.output_html = secret_html
+    orig_read_bytes = Path.read_bytes
+
+    def _boom_read(self):
+        if self == secret_html:
+            raise OSError(13, f"Permission denied: '{secret_html}'")
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _boom_read)
+    st_page, page_text = site.call("GET", "/")
+    assert st_page == 500
+    assert str(tmp_path) not in page_text
+    assert "Permission denied" not in page_text
+
+
+def test_handler_timeout_and_sse_subscriber_cap(tmp_path):
+    from src.web.server import BrokerCapacityError, EventBroker, _Handler
+
+    assert isinstance(_Handler.timeout, (int, float))
+    assert 0 < _Handler.timeout <= 60
+
+    broker = EventBroker(max_queue=2, max_subscribers=2)
+    q1 = broker.subscribe()
+    q2 = broker.subscribe()
+    with pytest.raises(BrokerCapacityError):
+        broker.subscribe()
+    broker.unsubscribe(q1)
+    q3 = broker.subscribe()
+    broker.unsubscribe(q2)
+    broker.unsubscribe(q3)
+
+    site = Site(tmp_path)
+    server = create_server(
+        "127.0.0.1", 0, data_dir=site.data, output_html=site.page, poll_fn=lambda: 0
+    )
+    server.app.broker = EventBroker(max_queue=2, max_subscribers=1)
+    held = server.app.broker.subscribe()
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    )
+    thread.start()
+    try:
+        st, hdrs, _body = _request(
+            server.server_port, "GET", "/api/events/stream?max_events=1"
+        )
+        assert st == 503
+        assert hdrs["X-Frame-Options"] == "DENY"
+    finally:
+        server.app.broker.unsubscribe(held)
+        server.shutdown()
+        server.server_close()
+        thread.join(5)
+
+
+def test_post_preflight_rejects_unauth_disallowed_and_bad_content_length_before_reading_body(
+    tmp_path, monkeypatch
+):
+    import socket
+
+    monkeypatch.setenv("OSPF_MONITOR_INGEST_TOKEN", "secret-tok")
+    site = Site(tmp_path)
+    server = create_server(
+        "127.0.0.1", 0, data_dir=site.data, output_html=site.page, poll_fn=lambda: 0
+    )
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    )
+    thread.start()
+
+    def _raw_head_only(raw_req: bytes) -> int:
+        with socket.create_connection(
+            ("127.0.0.1", server.server_port), timeout=2.0
+        ) as sock:
+            sock.settimeout(2.0)
+            sock.sendall(raw_req)
+            resp = sock.recv(4096)
+        status_line = resp.split(b"\r\n", 1)[0].decode("latin-1")
+        return int(status_line.split(" ", 2)[1])
+
+    try:
+        # 1. Unauthenticated ingest with huge Content-Length -> immediate 401
+        assert (
+            _raw_head_only(
+                b"POST /api/ingest/lsdb HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Type: application/json\r\n"
+                b"Content-Length: 10000000\r\n\r\n"
+            )
+            == 401
+        )
+        # 2. Disallowed POST /api/status with huge Content-Length -> immediate 405
+        assert (
+            _raw_head_only(
+                b"POST /api/status HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Length: 10000000\r\n\r\n"
+            )
+            == 405
+        )
+        # 3. Oversized POST /api/poll (> 64 KiB) -> immediate 413
+        assert (
+            _raw_head_only(
+                b"POST /api/poll HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Length: 100000\r\n\r\n"
+            )
+            == 413
+        )
+        # 4. Invalid Content-Length on authenticated ingest -> immediate 400
+        assert (
+            _raw_head_only(
+                b"POST /api/ingest/lsdb HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Authorization: Bearer secret-tok\r\n"
+                b"Content-Type: application/json\r\n"
+                b"Content-Length: abc\r\n\r\n"
+            )
+            == 400
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(5)
