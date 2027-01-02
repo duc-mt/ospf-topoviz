@@ -679,3 +679,19 @@ def test_build_topology_skips_malformed_empty_or_none_lsa_ids() -> None:
     topo = OSPFParser.build_topology(lsdb)
     node_ids = {n["id"] for n in topo["nodes"]}
     assert node_ids == {"10.0.0.1"}
+
+
+def test_abr_stale_lsa_in_one_area_is_not_masked_by_fresh_lsa_in_another():
+    from src.vendors.base import Lsdb, RouterLsa
+
+    lsdb = Lsdb(
+        router_lsas=[
+            RouterLsa(router_id="10.0.0.1", area="0.0.0.0", age=120, links=[]),
+            RouterLsa(router_id="10.0.0.1", area="0.0.0.1", age=2800, links=[]),
+        ]
+    )
+    topo = OSPFParser.build_topology(lsdb, stale_age=2400, maxage_age=3500)
+    node = next(n for n in topo["nodes"] if n["id"] == "10.0.0.1")
+    assert node["lsa_age"] == 2800
+    assert node.get("stale") is True
+    assert "10.0.0.1" in topo["metadata"]["stale_nodes"]

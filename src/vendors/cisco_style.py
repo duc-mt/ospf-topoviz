@@ -68,7 +68,7 @@ _EXT_TAG = re.compile(
     r"^\s*External\s+Route\s+Tag\s*:\s*(0x[0-9a-fA-F]+|\d+)", re.IGNORECASE
 )
 _LS_START = re.compile(r"^\s*LS\s+age\s*:", re.IGNORECASE)
-_LS_AGE = re.compile(r"^\s*LS\s+age\s*:\s*(?:MAXAGE\()?(\d+)", re.IGNORECASE)
+_LS_AGE = re.compile(r"^\s*LS\s+age\s*:\s*(?:MAXAGE\s*\(\s*)?(\d+)", re.IGNORECASE)
 _ABR_LINE = re.compile(r"^\s*Area\s+Border\s+Router\s*$", re.IGNORECASE)
 _ASBR_LINE = re.compile(r"^\s*AS\s+Boundary\s+Router\s*$", re.IGNORECASE)
 _ROUTER_FLAGS = re.compile(r"^\s*Flags:\s*0x([0-9a-fA-F]+)", re.IGNORECASE)

@@ -407,11 +407,16 @@ def dotted_mask(mask: str | None) -> str | None:
     if not mask:
         return None
     text = str(mask).strip()
+    if not text:
+        return None
     try:
         if text.startswith("/") or text.isdigit():
-            return str(ipaddress.ip_network(f"0.0.0.0/{text.lstrip('/')}").netmask)
-        ipaddress.ip_address(text)
-        return text
+            return str(ipaddress.IPv4Network(f"0.0.0.0/{text.lstrip('/')}").netmask)
+        addr = ipaddress.IPv4Address(text)
+        inv = (~int(addr)) & 0xFFFFFFFF
+        if (inv & (inv + 1)) != 0:
+            return None
+        return str(addr)
     except ValueError:
         return None
 
