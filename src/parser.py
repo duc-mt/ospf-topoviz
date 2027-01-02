@@ -693,10 +693,10 @@ class OSPFParser(BaseParser):
 
     @staticmethod
     def _note_age(node: dict, age: int | None) -> None:
-        """Keep the youngest LSA age of a node (a router in several areas has several LSAs)."""
+        """Keep the oldest LSA age of a node so a stale LSA in one area is not masked by a fresher LSA in another."""
         if age is not None:
             node["lsa_age"] = (
-                age if "lsa_age" not in node else min(node["lsa_age"], age)
+                age if "lsa_age" not in node else max(node["lsa_age"], age)
             )
 
     @staticmethod

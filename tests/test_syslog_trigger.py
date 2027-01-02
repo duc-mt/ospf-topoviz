@@ -218,3 +218,51 @@ def test_syslog_allowed_sources_cidr_allowlist_filters_untrusted_senders() -> No
         assert allowed_ev.wait(timeout=1.5)
     finally:
         srv_allow.stop()
+
+
+def test_matcher_handles_ios_xr_and_bracketless_ospfd() -> None:
+    matcher = OspfSyslogMatcher()
+    assert matcher.matches(
+        "RP/0/RP0/CPU0:Jan  1 00:00:01.123 UTC: ospf[1018]: %ROUTING-OSPF-5-ADJCHG : Process 1, Nbr 10.0.0.2 on Gi0/0/0/0 in area 0 from FULL to DOWN"
+    )
+    assert matcher.matches(
+        "%ROUTING-OSPFv3-5-ADJCHG: Process 1, Nbr 10.0.0.2 from FULL to DOWN"
+    )
+    assert matcher.matches(
+        "2026-11-21 router1 ospfd: nsm_change_state(10.0.0.2, Full -> Deleted)"
+    )
+
+
+def test_udp_server_supports_ipv6_bind() -> None:
+    import pytest
+
+    try:
+        probe = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+        try:
+            probe.bind(("::1", 0))
+        finally:
+            probe.close()
+    except OSError:
+        pytest.skip("IPv6 loopback not available in this environment")
+
+    called = threading.Event()
+    srv = SyslogTriggerServer(
+        SyslogTriggerConfig(
+            enabled=True,
+            bind="::1",
+            port=0,
+            debounce_seconds=0.05,
+            cooldown_seconds=0.1,
+        ),
+        trigger_callback=lambda _r: called.set(),
+    )
+    srv.start()
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as sock:
+            sock.sendto(
+                b"<189> %OSPF-5-ADJCHG: Process 1, Nbr 10.0.0.2 from FULL to DOWN",
+                ("::1", srv.server_port),
+            )
+        assert called.wait(timeout=2.0)
+    finally:
+        srv.stop()

@@ -459,3 +459,38 @@ Adv rtr : 10.0.0.2
     assert len(lsas) == 2
     assert lsas[0].area == "0.0.0.1"
     assert lsas[1].area == "n/a"
+
+
+def test_cisco_style_parses_maxage_with_space() -> None:
+    from src.vendors.cisco_style import CiscoStyleTextAdapter
+
+    raw = """OSPF Router with ID (10.0.0.1) (Process ID 1)
+
+                Router Link States (Area 0.0.0.0)
+
+  LS age: MAXAGE (3600)
+  Options: (No TOS-capability, DC)
+  LS Type: Router Links
+  Link State ID: 10.0.0.1
+  Advertising Router: 10.0.0.1
+  LS Seq Number: 0x80000001
+  Number of Links: 0
+"""
+    lsdb = CiscoStyleTextAdapter("vyos").parse(raw, "", None)
+    assert len(lsdb.router_lsas) == 1
+    assert lsdb.router_lsas[0].age == 3600
+
+
+def test_dotted_mask_rejects_non_mask_ips_and_hostmasks() -> None:
+    from src.vendors.base import dotted_mask
+
+    assert dotted_mask("/24") == "255.255.255.0"
+    assert dotted_mask("24") == "255.255.255.0"
+    assert dotted_mask("0") == "0.0.0.0"
+    assert dotted_mask("32") == "255.255.255.255"
+    assert dotted_mask("255.255.255.0") == "255.255.255.0"
+    assert dotted_mask("255.255.255.255") == "255.255.255.255"
+    assert dotted_mask("0.0.0.0") == "0.0.0.0"
+
+    for bad in ("10.1.2.3", "255.0.255.0", "0.0.0.255", "::1", "/33", "not-a-mask"):
+        assert dotted_mask(bad) is None, bad

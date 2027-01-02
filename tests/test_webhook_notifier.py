@@ -330,3 +330,51 @@ def test_webhook_retries_transient_5xx_and_429_but_not_400() -> None:
     with patch("urllib.request.OpenerDirector.open", side_effect=[err_400]) as m_open3:
         assert notifier.send_alert("T", "M", level="critical") is False
         assert m_open3.call_count == 1
+
+
+def test_webhook_env_url_does_not_bleed_across_multiple_entries(monkeypatch) -> None:
+    monkeypatch.setenv("OSPF_MONITOR_WEBHOOK_URL", "https://slack.example/secret")
+    monkeypatch.setenv("CUSTOM_DISCORD_HOOK", "https://discord.example/hook")
+
+    disp_multi = NotifierDispatcher.from_settings(
+        {
+            "alerting": {
+                "webhooks": [
+                    {
+                        "name": "slack",
+                        "enabled": True,
+                        "url": "https://slack.example/explicit",
+                    },
+                    {"name": "blank", "enabled": True, "url": ""},
+                ]
+            }
+        }
+    )
+    assert disp_multi.webhooks[0].config.url == "https://slack.example/explicit"
+    assert disp_multi.webhooks[1].config.url == ""
+
+    disp_url_env = NotifierDispatcher.from_settings(
+        {
+            "alerting": {
+                "webhooks": [
+                    {
+                        "name": "slack",
+                        "enabled": True,
+                        "url": "https://slack.example/explicit",
+                    },
+                    {
+                        "name": "discord",
+                        "enabled": True,
+                        "url": "",
+                        "url_env": "CUSTOM_DISCORD_HOOK",
+                    },
+                ]
+            }
+        }
+    )
+    assert disp_url_env.webhooks[1].config.url == "https://discord.example/hook"
+
+    disp_single = NotifierDispatcher.from_settings(
+        {"alerting": {"webhooks": [{"name": "only", "enabled": True, "url": ""}]}}
+    )
+    assert disp_single.webhooks[0].config.url == "https://slack.example/secret"

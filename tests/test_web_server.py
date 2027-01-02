@@ -1261,3 +1261,111 @@ def test_post_preflight_rejects_unauth_disallowed_and_bad_content_length_before_
         server.shutdown()
         server.server_close()
         thread.join(5)
+
+
+def test_serve_honors_theme_and_output_flags_and_stops_syslog_when_bgpls_start_fails(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    import main as cli_main
+    import src.realtime.bgpls_collector as bgp_mod
+    import src.realtime.syslog_trigger as st_mod
+    import src.web.server as web_server
+
+    captured = {}
+    server_closed = 0
+    run_called = 0
+
+    def _make_stub_server(*_args, **kwargs):
+        captured.clear()
+        captured.update(kwargs)
+
+        def _close():
+            nonlocal server_closed
+            server_closed += 1
+
+        return SimpleNamespace(
+            server_port=8080,
+            server_close=_close,
+            app=SimpleNamespace(
+                coordinator=SimpleNamespace(trigger=lambda *a, **k: None),
+                ingest=SimpleNamespace(submit_lsdb=lambda *a, **k: None),
+            ),
+        )
+
+    def _fake_run(_server):
+        nonlocal run_called
+        run_called += 1
+
+    monkeypatch.setattr(cli_main, "load_settings", lambda *_a, **_k: {})
+    monkeypatch.setattr(web_server, "create_server", _make_stub_server)
+    monkeypatch.setattr(web_server, "run_server", _fake_run)
+
+    # Sub-case 1: --theme and --output (.html) are honored; non-HTML --output falls back to OUTPUT_HTML
+    custom_html = tmp_path / "custom.html"
+    rc = cli_main.serve(
+        cli_main.parse_args(
+            ["--serve", "--theme", "dark", "--output", str(custom_html)]
+        )
+    )
+    assert rc == cli_main.EXIT_OK
+    assert captured["output_html"] == custom_html
+    assert captured["options"].theme == "dark"
+    assert captured["options"].theme_explicit is True
+    assert run_called == 1
+    assert server_closed == 1
+
+    custom_png = tmp_path / "map.png"
+    rc = cli_main.serve(cli_main.parse_args(["--serve", "--output", str(custom_png)]))
+    assert rc == cli_main.EXIT_OK
+    assert captured["output_html"] == cli_main.OUTPUT_HTML
+    assert server_closed == 2
+
+    # Sub-case 2: cleanup syslog_srv and server socket when BgpLsCollector.start() raises
+    run_called = 0
+    server_closed = 0
+    syslog_started = 0
+    syslog_stopped = 0
+
+    class _StubSyslog:
+        def __init__(self, _cfg, _cb):
+            pass
+
+        def start(self):
+            nonlocal syslog_started
+            syslog_started += 1
+
+        def stop(self):
+            nonlocal syslog_stopped
+            syslog_stopped += 1
+
+    class _FailingBgpLs:
+        def __init__(self, _cfg, on_lsdb=None):
+            pass
+
+        def start(self):
+            raise OSError("bind failed")
+
+        def stop(self):
+            raise AssertionError("stop() must not be called when start() failed")
+
+    monkeypatch.setattr(
+        cli_main,
+        "load_settings",
+        lambda *_a, **_k: {
+            "realtime": {
+                "syslog_trigger": {"enabled": True},
+                "bgpls": {"enabled": True},
+            }
+        },
+    )
+    monkeypatch.setattr(st_mod, "SyslogTriggerServer", _StubSyslog)
+    monkeypatch.setattr(bgp_mod, "BgpLsCollector", _FailingBgpLs)
+
+    with pytest.raises(OSError, match="bind failed"):
+        cli_main.serve(cli_main.parse_args(["--serve"]))
+    assert syslog_started == 1
+    assert syslog_stopped == 1
+    assert server_closed == 1
+    assert run_called == 0

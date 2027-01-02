@@ -954,3 +954,20 @@ def test_parse_args_accepts_the_new_flags():
     assert (args.mode, args.seeds) == ("fallback", "10.1.1.1,10.1.1.2")
     with pytest.raises(SystemExit):
         main.parse_args(["--mode", "round-robin"])
+
+
+def test_legacy_device_validates_host_format():
+    with pytest.raises(ConfigError, match="valid host"):
+        device_entries(
+            {
+                "device": {
+                    "host": "bad host; rm -rf /",
+                    "username": "u",
+                    "password": "p",
+                }
+            }
+        )
+    entries = device_entries(
+        {"device": {"host": " 10.0.0.1 ", "username": "u", "password": "p"}}
+    )
+    assert entries[0]["host"] == "10.0.0.1"

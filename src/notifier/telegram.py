@@ -11,6 +11,7 @@ import logging
 import mimetypes
 import os
 import re
+import secrets
 import threading
 import time
 import urllib.error
@@ -482,21 +483,36 @@ class TelegramNotifier(BaseNotifier):
         file_bytes: bytes,
         mime_type: str,
     ) -> tuple[bytes, str]:
-        boundary = f"----WebKitFormBoundary{hashlib.md5(str(time.time()).encode()).hexdigest()[:16]}"
+        def _escape_disp(val: Any) -> str:
+            return (
+                str(val)
+                .replace("\r", "")
+                .replace("\n", "")
+                .replace("\\", "\\\\")
+                .replace('"', '\\"')
+            )
+
+        boundary = f"----OspfTopoVizBoundary{secrets.token_hex(12)}"
         buffer = io.BytesIO()
 
         for key, value in fields.items():
             if value is None:
                 continue
+            encoded_val = (
+                ("true" if value else "false")
+                if isinstance(value, bool)
+                else str(value)
+            )
             buffer.write(f"--{boundary}\r\n".encode())
             buffer.write(
-                f'Content-Disposition: form-data; name="{key}"\r\n\r\n'.encode()
+                f'Content-Disposition: form-data; name="{_escape_disp(key)}"\r\n\r\n'.encode()
             )
-            buffer.write(f"{value}\r\n".encode())
+            buffer.write(f"{encoded_val}\r\n".encode())
 
         buffer.write(f"--{boundary}\r\n".encode())
         buffer.write(
-            f'Content-Disposition: form-data; name="{file_field}"; filename="{file_name}"\r\n'.encode()
+            f'Content-Disposition: form-data; name="{_escape_disp(file_field)}"; '
+            f'filename="{_escape_disp(file_name)}"\r\n'.encode()
         )
         buffer.write(f"Content-Type: {mime_type}\r\n\r\n".encode())
         buffer.write(file_bytes)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from pathlib import Path
 
 import pytest
 
@@ -502,3 +503,16 @@ def test_render_html_rejects_nan_and_infinity_floats():
     scene["nodes"][0]["x"] = float("inf")
     with pytest.raises(ValueError):
         render_html(scene)
+
+
+def test_explorer_template_escapes_severity_status_and_validates_coords():
+    html = (
+        Path(__file__).resolve().parent.parent / "src" / "web" / "explorer.html"
+    ).read_text(encoding="utf-8")
+    assert "class=\"dot ' + esc(f.severity)" in html
+    assert "esc(String(l.status).toUpperCase())" in html
+    assert "function validCoordPair(" in html
+    assert (
+        "Number.isFinite"
+        in html.split("function validCoordPair(", 1)[1].split("}", 1)[0]
+    )

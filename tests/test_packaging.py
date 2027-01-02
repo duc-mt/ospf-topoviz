@@ -534,3 +534,25 @@ def test_systemd_service_hardening_directives() -> None:
     }
     missing = sorted(required - set(active_lines))
     assert missing == [], f"missing systemd hardening directives: {missing}"
+
+
+def test_run_sh_enables_set_eu_and_cron_script_avoids_double_cleanup() -> None:
+    import subprocess
+
+    run_sh = ROOT / "scripts" / "run.sh"
+    active_run = [
+        ln.strip()
+        for ln in run_sh.read_text(encoding="utf-8").splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    ]
+    assert "set -eu" in active_run
+    assert subprocess.run(["sh", "-n", str(run_sh)], check=False).returncode == 0
+
+    cron_sh = ROOT / "scripts" / "run_ospf_cron.sh"
+    active_cron = [
+        ln.strip()
+        for ln in cron_sh.read_text(encoding="utf-8").splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    ]
+    cleanup_traps = [ln for ln in active_cron if ln.startswith("trap cleanup ")]
+    assert cleanup_traps == ["trap cleanup EXIT"]

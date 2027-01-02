@@ -57,9 +57,11 @@ class OspfSyslogMatcher:
     """Multi-vendor regex classifier matching OSPF adjacency, interface, and LSA syslogs."""
 
     _PATTERNS = (
-        re.compile(r"%OSPF(?:v3)?-\d+-(?:ADJCHG|ERRRCV|NBR|IF)", re.IGNORECASE),
         re.compile(
-            r"\bospfd\[[^\]]+\]:.*(?:nsm_change_state|Neighbor|Interface|LSA)",
+            r"%(?:ROUTING-)?OSPF(?:v3)?-\d+-(?:ADJCHG|ERRRCV|NBR|IF)", re.IGNORECASE
+        ),
+        re.compile(
+            r"\bospfd(?:\[[^\]]+\])?:.*(?:nsm_change_state|Neighbor|Interface|LSA)",
             re.IGNORECASE,
         ),
         re.compile(r"\bRPD_OSPF_(?:NBRUP|NBRDOWN|IFSTATE|LSA)", re.IGNORECASE),
@@ -123,18 +125,22 @@ class SyslogTriggerServer:
         """Bind UDP socket and begin serving in a background daemon thread."""
         if self._sock is not None:
             return
+        bind_clean = self.config.bind.strip().split("%", 1)[0]
         try:
-            bind_is_loopback = ipaddress.ip_address(
-                self.config.bind.strip().split("%", 1)[0]
-            ).is_loopback
+            bind_addr = ipaddress.ip_address(bind_clean)
+            bind_is_loopback = bind_addr.is_loopback
+            is_v6 = bind_addr.version == 6
         except ValueError:
             bind_is_loopback = self.config.bind.strip().lower() == "localhost"
+            is_v6 = False
         if not self._allowed_networks and not bind_is_loopback:
             logger.warning(
                 "Syslog trigger bound to non-loopback address %s without allowed_sources CIDR allowlist",
                 self.config.bind,
             )
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock = socket.socket(
+            socket.AF_INET6 if is_v6 else socket.AF_INET, socket.SOCK_DGRAM
+        )
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind((self.config.bind, self.config.port))
         sock.settimeout(0.5)

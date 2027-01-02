@@ -81,12 +81,19 @@ class WebhookConfig:
     retry_backoff: float = DEFAULT_RETRY_BACKOFF
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any] | None) -> WebhookConfig:
+    def from_dict(
+        cls,
+        data: dict[str, Any] | None,
+        *,
+        allow_env_fallback: bool = True,
+    ) -> WebhookConfig:
         """Build from a YAML mapping with optional env fallback."""
         data = data or {}
-        url = str(
-            data.get("url") or os.environ.get("OSPF_MONITOR_WEBHOOK_URL") or ""
-        ).strip()
+        url = str(data.get("url") or "").strip()
+        if not url and data.get("url_env"):
+            url = os.environ.get(str(data["url_env"]).strip(), "").strip()
+        elif not url and allow_env_fallback:
+            url = os.environ.get("OSPF_MONITOR_WEBHOOK_URL", "").strip()
         fmt = str(data.get("format") or "generic").strip().lower()
         if fmt not in ("generic", "slack", "teams", "discord"):
             fmt = "generic"

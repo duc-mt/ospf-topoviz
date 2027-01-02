@@ -76,9 +76,14 @@ class NotifierDispatcher:
         webhooks: list[WebhookNotifier] = []
         raw_wh = alerting.get("webhooks") or ()
         if isinstance(raw_wh, list):
-            for entry in raw_wh:
-                if isinstance(entry, dict):
-                    webhooks.append(WebhookNotifier(WebhookConfig.from_dict(entry)))
+            dict_entries = [e for e in raw_wh if isinstance(e, dict)]
+            allow_env = len(dict_entries) == 1
+            for entry in dict_entries:
+                webhooks.append(
+                    WebhookNotifier(
+                        WebhookConfig.from_dict(entry, allow_env_fallback=allow_env)
+                    )
+                )
 
         loki = (
             LokiExporter(LokiConfig.from_dict(alerting.get("loki")))
