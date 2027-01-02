@@ -1,6 +1,6 @@
 [Unit]
 Description=OSPF TopoViz - Network Discovery & Alerting Pipeline
-Documentation=https://github.com/m-duc/ospf-topoviz
+Documentation=https://github.com/duc-mt/ospf-topoviz
 After=network-online.target
 Wants=network-online.target
 

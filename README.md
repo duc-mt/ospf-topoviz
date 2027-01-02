@@ -10,7 +10,7 @@ python main.py --replay samples/vyos
 
 ## Features
 
-- **Multi-vendor** — Cisco IOS/IOS-XE/IOS-XR/NX-OS, Juniper JunOS, Arista EOS, VyOS/FRR, Huawei VRP
+- **Multi-vendor** — Cisco IOS/IOS-XE/IOS-XR/NX-OS, Juniper JunOS, Arista EOS, Aruba AOS-CX, VyOS/FRR, Huawei VRP
 - **Live polling** over SSH (Netmiko) or **offline replay** from saved CLI output
 - **End-to-end visibility** — besides the LSDB, each router's **OSPF neighbour table** and **OSPF routing table (RIB)** are read and cross-checked: LSDB adjacencies vs real neighbour state, neighbour flaps between runs, and an SPF recomputed from the LSDB vs the actual routes (blackholes, suboptimal paths, lost ECMP, routes overridden by static/BGP)
 - **Multi-seed polling** — `fallback` uses the first seed that answers (high availability); `merge` polls several seeds in parallel and combines their LSDBs and neighbour tables into one view, across areas
@@ -35,7 +35,7 @@ python main.py --replay samples/vyos
 
 For offline environments on Linux (or Windows WSL2) without needing Python or pip:
 
-1. Download the standalone executable from [GitHub Releases](https://github.com/duc-mt/ospf-lsdb-monitor/releases) under **Latest Build**:
+1. Download the standalone executable from [GitHub Releases](https://github.com/duc-mt/ospf-topoviz/releases) under **Latest Build**:
    - `ospf-topoviz-linux-amd64` (Linux 64-bit)
 2. Place the executable in an empty directory:
    ```bash
@@ -83,8 +83,8 @@ brew install graphviz
 ## Installation
 
 ```bash
-git clone https://github.com/duc-mt/ospf-lsdb-monitor.git
-cd ospf-lsdb-monitor
+git clone https://github.com/duc-mt/ospf-topoviz.git
+cd ospf-topoviz
 
 python3 -m venv venv
 source venv/bin/activate
@@ -158,9 +158,6 @@ data_quality:
   stale_lsa_age: 2400      # seconds: older than this and still in the database -> flagged stale
   maxage_lsa_age: 3500     # seconds: LSAs this old are being flushed and are ignored (0 = off)
 
-visualization:
-  theme: light             # light | dark: the Graphviz picture (the explorer starts in "auto")
-
 ospf_process_id: 1         # omit for platforms without process IDs (JunOS, VyOS)
 
 guard:
@@ -169,6 +166,7 @@ guard:
   flag_partition: true      # flag run if the graph splits into more pieces than before
 
 visualization:             # every key optional; these are the defaults
+  theme: light             # light | dark: the Graphviz picture (the explorer starts in "auto")
   rankdir: auto            # auto = left-to-right when a node has 6+ neighbours, else top-to-bottom (or TB/LR/BT/RL)
   router_shape: box3d      # box3d | box | circle | ellipse | oval | doublecircle
   show_interfaces: true    # interface address printed next to each cost
@@ -224,6 +222,7 @@ Next to the LSDB each polled router is asked for its OSPF neighbour table and it
 | Cisco IOS / IOS-XE | `show ip ospf neighbor` | `show ip route ospf` |
 | Cisco NX-OS | `show ip ospf neighbors detail` | `show ip route ospf` |
 | Arista EOS | `show ip ospf neighbor` | `show ip route ospf` |
+| Aruba AOS-CX | `show ip ospf neighbor` | `show ip route ospf` |
 | Juniper Junos | `show ospf neighbor detail` | `show route protocol ospf` |
 | VyOS / FRR | `show ip ospf neighbor` | `show ip route ospf` |
 | Cisco IOS-XR, Huawei VRP | neighbour table only | not collected |
@@ -253,6 +252,7 @@ What it cannot do, and why: only Type 1/2 LSAs are read, so inter-area and exter
 | `cisco_nxos` | Cisco NX-OS |
 | `juniper_junos` | Juniper JunOS |
 | `arista_eos` | Arista EOS |
+| `aruba_aoscx` | Aruba AOS-CX |
 | `vyos` | VyOS / FRR |
 | `huawei` / `huawei_vrpv8` | Huawei VRP |
 
@@ -336,10 +336,15 @@ python main.py --serve --port 9000 --replay samples/vyos
 | `GET /api/history?limit=N` | the latest runs, newest first (default 50, at most 500) |
 | `GET /api/history/<run_id>` | one run: changes, findings and the complete graph |
 | `GET /api/history/<run_id>/scene` | that run as the explorer draws it (what the slider loads) |
+| `GET /api/events` | filterable topology event log (`type`, `severity`, `router`, `prefix`, `q`, `since`, `until`, `limit`) |
+| `GET /api/events/histogram` | event counts bucketed over time (`bucket=15m\|1h\|1d`, optional `since`/`until`) |
+| `GET /api/events/stream` | Server-Sent Events (SSE) stream pushing `topology_updated` notifications |
 | `GET /api/trace?source=<router_id>&dest=<ip\|prefix>` | the shortest path(s) over the current topology |
-| `POST /api/poll` | starts a poll in the background: `202`, or `409` if one is already running |
+| `POST /api/poll` | starts a poll in the background: `202`, `409` if running, `429` during `poll_cooldown` (same-origin CSRF checked) |
+| `POST /api/ingest/lsdb` | push an LSDB snapshot directly (requires bearer token `OSPF_MONITOR_INGEST_TOKEN` on non-loopback) |
+| `GET /metrics` | Prometheus metrics in text exposition format |
 
-Answers are `{"status": "ok", "data": ...}` or `{"status": "error", "error": "..."}` with `200`/`202`, `400`, `404`, `405`, `409` or `501` (no poller). Input is validated (`ipaddress`, a strict run-ID pattern); the server never maps a URL to a file. Settings (`server:` in the settings file; environment variables win, then `--port`): `host` (default `127.0.0.1`), `port` (`8080`), `poll_interval` (seconds between polls the server starts itself, `0` = only on `POST /api/poll`) — `OSPF_MONITOR_HOST`, `OSPF_MONITOR_PORT`, `OSPF_MONITOR_POLL_INTERVAL`.
+Answers are `{"status": "ok", "data": ...}` or `{"status": "error", "error": "..."}` with `200`/`202`, `400`, `401`, `403`, `404`, `405`, `409`, `429` or `501` (no poller). Input is validated (`ipaddress`, a strict run-ID pattern); the server never maps a URL to a file. Settings (`server:` in the settings file; environment variables win, then `--port`): `host` (default `127.0.0.1`), `port` (`8080`), `poll_interval` (seconds between polls the server starts itself, `0` = only on `POST /api/poll`), `poll_cooldown` (minimum seconds between completed API-triggered polls) — `OSPF_MONITOR_HOST`, `OSPF_MONITOR_PORT`, `OSPF_MONITOR_POLL_INTERVAL`, `OSPF_MONITOR_POLL_COOLDOWN`.
 
 **The server has no login and can start polls of your routers.** Keep it on the loopback address, or put something that authenticates in front of it. Only one poll runs at a time: the CLI, cron and the server share the lock `data/.poll.lock` (a run that finds it taken exits with code 1 without alerting; `--dry-run` needs no lock).
 
@@ -403,6 +408,16 @@ Options:
   --layout ENGINE       Graphviz layout engine: dot, neato, fdp, sfdp, circo, ... (default: dot)
   --accept-changes      Commit this run as the new baseline even if the guard flagged it
   --dry-run             Build and diff the topology without saving any state files
+  --init                Generate sample settings.yaml in the current directory and exit
+  --test-telegram       Send a test alert message to Telegram using current configuration and exit
+  --test-alerts         Send a test alert/event to all enabled alerting sinks and exit
+  --show-bgpls-config   Print ready-to-paste BGP-LS config snippets (IOS-XR, NX-OS, FRR/VyOS, EOS, Junos) and exit
+  --bgpls               Run the embedded native BGP-LS collector during --serve (when realtime.bgpls is configured)
+  --doctor-passive      Run passive OSPF listener diagnostics (DBD MTU, GRE conntrack, iptables) and exit
+  --passive-mode {gre,macvlan}
+                        Passive sidecar link mode for --doctor-passive (default: gre)
+  --iface IFACE         Passive interface name for --doctor-passive (default: gre1)
+  --peer IP             Optional remote peer IP for --doctor-passive
   -v, --verbose         Enable debug logging
   --version             Show version and exit
 ```
@@ -562,11 +577,12 @@ With neighbour and routing-table data the run adds the cross-check tables (shown
 
 OSPF TopoViz includes a decoupled Telegram notification dispatcher that alerts on topology diffs, unhandled pipeline crashes, and neighbor/route findings:
 
-- **Instant Connectivity Test**: Verify bot credentials and chat IDs immediately:
+- **Instant Connectivity Test**: Verify bot credentials and chat IDs, or test all enabled alerting sinks (Telegram, webhooks, Loki, Zabbix, `event_log`):
   ```bash
   ./run --test-telegram
+  ./run --test-alerts
   ```
-- **Concurrency-Safe Cron**: Use [`scripts/run_ospf_cron.sh`](scripts/run_ospf_cron.sh) with non-blocking `flock` to avoid overlapping discovery jobs:
+- **Concurrency-Safe Cron**: Use [`scripts/run_ospf_cron.sh`](scripts/run_ospf_cron.sh) with non-blocking `flock` (`data/.cron.lock`) to avoid overlapping discovery jobs:
   ```cron
   */15 * * * * /home/nms-net/ospf-topoviz/scripts/run_ospf_cron.sh >> /var/log/ospf-topoviz-cron.log 2>&1
   ```

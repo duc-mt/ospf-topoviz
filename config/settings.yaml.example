@@ -8,8 +8,10 @@
 # ==============================================================================
 # OSPF TopoViz - settings template
 #
-# Credentials can also come from the environment, which then wins over this file:
+# Credentials can also come from the environment:
 #   OSPF_MONITOR_USERNAME, OSPF_MONITOR_PASSWORD, OSPF_MONITOR_SECRET
+#   - Legacy single-device mode (device:): env vars override values in this file.
+#   - Multi-seed mode (seeds.devices): per-device value > OSPF_MONITOR_* > shared seeds: value.
 # Do not commit real credentials into git.
 
 # ---- Seed routers -------------------------------------------------------------------------------
@@ -30,13 +32,11 @@ seeds:
   devices:
     - host: "10.255.255.6"
       device_type: vyos      # Netmiko device type = platform parser and commands (list below)
-      username: admin
       password: ""           # empty -> OSPF_MONITOR_PASSWORD
       priority: 1            # fallback order, lowest first (default: the order written here)
       tags: ["Area0", "Core"]    # shown in the ROLE column of the result table
     - host: "10.255.255.4"
       device_type: vyos
-      username: admin
       password: ""
       priority: 2
       tags: ["Area0", "Transit"]
@@ -61,6 +61,7 @@ seeds:
   #   cisco_nxos             Cisco NX-OS          (Genie, default VRF)
   #   juniper_junos          Juniper Junos        (Genie)
   #   arista_eos             Arista EOS           (text parser)
+  #   aruba_aoscx            Aruba AOS-CX         (text parser)
   #   vyos                   VyOS / FRR           (text parser)
   #   huawei, huawei_vrpv8   Huawei VRP           (text parser)
 
@@ -145,8 +146,9 @@ alerting:
   # webhooks:
   #   - name: slack-noc
   #     enabled: false
-  #     format: slack          # generic | slack | teams | discord
-  #     url: ""                # Or env OSPF_MONITOR_WEBHOOK_URL
+  #     format: slack          # generic | slack | teams (Adaptive Card) | teams_legacy (MessageCard) | discord
+  #     url: ""                # Or env OSPF_MONITOR_WEBHOOK_URL (single entry) or url_env below
+  #     # url_env: MY_WEBHOOK_URL
   #     min_severity: warning
   #     events: ["link_down", "link_up", "link_cost_changed", "node_flag_changed", "finding_raised"]
   # loki:
@@ -155,6 +157,10 @@ alerting:
   #   job: ospf-topoviz
   #   asn: "0"
   #   tenant_id: ""
+  #   # username: ""           # Or env OSPF_MONITOR_LOKI_USERNAME (Basic auth)
+  #   # password: ""           # Or env OSPF_MONITOR_LOKI_PASSWORD
+  #   # bearer_token: ""       # Or env OSPF_MONITOR_LOKI_TOKEN (Bearer auth; overrides Basic)
+  #   # headers: {}            # Extra HTTP headers (explicit Authorization overrides above)
   # zabbix:
   #   enabled: false
   #   server: 127.0.0.1
