@@ -17,10 +17,22 @@ from __future__ import annotations
 import ipaddress
 import os
 import tempfile
+import threading
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    fcntl = None  # type: ignore[assignment]
+
 __version__ = "1.0.0"
+
+DEFAULT_JSONL_MAX_BYTES = 10 * 1024 * 1024
+DEFAULT_JSONL_BACKUPS = 5
+_JSONL_LOCKS: dict[Path, threading.Lock] = {}
+_JSONL_LOCKS_GUARD = threading.Lock()
 
 
 def parse_bool(value: Any, default: bool = False) -> bool:
@@ -105,3 +117,55 @@ def atomic_write_text(
             tmp_path.unlink(missing_ok=True)
         raise
     return path
+
+
+def _jsonl_thread_lock(resolved_path: Path) -> threading.Lock:
+    with _JSONL_LOCKS_GUARD:
+        lock = _JSONL_LOCKS.get(resolved_path)
+        if lock is None:
+            lock = threading.Lock()
+            _JSONL_LOCKS[resolved_path] = lock
+        return lock
+
+
+def append_jsonl_locked(
+    path: str | os.PathLike,
+    lines: Sequence[str],
+    *,
+    max_bytes: int = DEFAULT_JSONL_MAX_BYTES,
+    backup_count: int = DEFAULT_JSONL_BACKUPS,
+) -> int:
+    """Append JSON lines safely under a thread + POSIX flock with size-based rotation."""
+    if not lines:
+        return 0
+    normalized = [line if line.endswith("\n") else f"{line}\n" for line in lines]
+    payload = "".join(normalized).encode("utf-8")
+    target = Path(path)
+    resolved = target.resolve()
+    tlock = _jsonl_thread_lock(resolved)
+    with tlock:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = target.parent / f".{target.name}.lock"
+        with lock_path.open("a+b") as lock_fh:
+            if fcntl is not None:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                if max_bytes > 0 and target.exists():
+                    size = target.stat().st_size
+                    if size > 0 and size + len(payload) > max_bytes:
+                        if backup_count <= 0:
+                            target.unlink(missing_ok=True)
+                        else:
+                            for idx in range(backup_count - 1, 0, -1):
+                                src_bak = target.parent / f"{target.name}.{idx}"
+                                dst_bak = target.parent / f"{target.name}.{idx + 1}"
+                                if src_bak.exists():
+                                    os.replace(src_bak, dst_bak)
+                            os.replace(target, target.parent / f"{target.name}.1")
+                with target.open("ab") as fh:
+                    fh.write(payload)
+                    fh.flush()
+            finally:
+                if fcntl is not None:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+    return len(normalized)

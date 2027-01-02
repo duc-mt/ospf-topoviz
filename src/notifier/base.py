@@ -8,13 +8,23 @@ from typing import Any
 from src import parse_bool
 
 __all__ = [
+    "DEFAULT_MAX_RETRIES",
+    "DEFAULT_RETRY_BACKOFF",
+    "MAX_RETRY_BACKOFF",
     "BaseNotifier",
     "alerting_master_disabled",
     "build_no_redirect_opener",
+    "is_retryable_http_error",
     "parse_bool",
+    "retry_delay",
     "sanitize_url",
     "validate_http_url",
 ]
+
+DEFAULT_MAX_RETRIES = 2
+DEFAULT_RETRY_BACKOFF = 0.5
+MAX_RETRY_BACKOFF = 5.0
+_RETRYABLE_HTTP_CODES = frozenset({429, 500, 502, 503, 504})
 
 
 class BaseNotifier(ABC):
@@ -74,6 +84,31 @@ def validate_http_url(url: str) -> bool:
     except ValueError:
         return False
     return parsed.scheme.lower() in ("http", "https") and bool(parsed.hostname)
+
+
+def is_retryable_http_error(exc: BaseException) -> bool:
+    """True for transient HTTP 429/5xx responses and socket/connection errors."""
+    import urllib.error
+
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in _RETRYABLE_HTTP_CODES
+    return isinstance(exc, (urllib.error.URLError, OSError, TimeoutError))
+
+
+def retry_delay(
+    attempt: int, base_backoff: float, exc: BaseException | None = None
+) -> float:
+    """Compute bounded exponential backoff (honoring numeric Retry-After on HTTP 429)."""
+    import urllib.error
+
+    if isinstance(exc, urllib.error.HTTPError) and exc.code == 429 and exc.headers:
+        raw_after = exc.headers.get("Retry-After")
+        if raw_after is not None:
+            try:
+                return min(max(0.0, float(raw_after)), MAX_RETRY_BACKOFF)
+            except ValueError:
+                pass
+    return min(max(0.0, base_backoff) * (2**attempt), MAX_RETRY_BACKOFF)
 
 
 class _NoRedirectHandler:

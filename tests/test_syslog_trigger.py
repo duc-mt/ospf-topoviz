@@ -140,3 +140,81 @@ def test_syslog_event_during_cooldown_schedules_deferred_poll() -> None:
         assert len(triggers) == 2
     finally:
         srv.stop()
+
+
+def test_syslog_allowed_sources_cidr_allowlist_filters_untrusted_senders() -> None:
+    import pytest
+
+    cfg = SyslogTriggerConfig.from_settings(
+        {
+            "enabled": "true",
+            "allowed_sources": ["192.0.2.0/24", "10.0.0.5"],
+        }
+    )
+    assert cfg.enabled is True
+    assert cfg.allowed_sources == ("192.0.2.0/24", "10.0.0.5")
+
+    with pytest.raises(ValueError):
+        SyslogTriggerConfig.from_settings(
+            {"enabled": True, "allowed_sources": ["not-a-cidr"]}
+        )
+
+    fired: list[str] = []
+    srv = SyslogTriggerServer(
+        SyslogTriggerConfig(
+            enabled=True,
+            bind="127.0.0.1",
+            port=0,
+            debounce_seconds=0.05,
+            cooldown_seconds=0.05,
+            allowed_sources=("192.0.2.0/24", "10.0.0.5"),
+        ),
+        trigger_callback=fired.append,
+    )
+    msg = "%OSPF-5-ADJCHG: Process 1, Nbr 10.0.0.2 from FULL to DOWN"
+    assert srv.handle_message(msg, source_ip="198.51.100.9") is False
+    assert srv.handle_message(msg, source_ip="192.0.2.42") is True
+    assert srv.handle_message(msg, source_ip="::ffff:192.0.2.42") is True
+    srv.stop()
+    assert fired == []
+
+    # Real UDP server drops packets from untrusted 127.0.0.1 when restricted
+    blocked_ev = threading.Event()
+    srv_block = SyslogTriggerServer(
+        SyslogTriggerConfig(
+            enabled=True,
+            bind="127.0.0.1",
+            port=0,
+            debounce_seconds=0.05,
+            cooldown_seconds=0.05,
+            allowed_sources=("192.0.2.0/24",),
+        ),
+        trigger_callback=lambda _r: blocked_ev.set(),
+    )
+    srv_block.start()
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.sendto(msg.encode("utf-8"), ("127.0.0.1", srv_block.server_port))
+        assert not blocked_ev.wait(timeout=0.2)
+    finally:
+        srv_block.stop()
+
+    allowed_ev = threading.Event()
+    srv_allow = SyslogTriggerServer(
+        SyslogTriggerConfig(
+            enabled=True,
+            bind="127.0.0.1",
+            port=0,
+            debounce_seconds=0.05,
+            cooldown_seconds=0.05,
+            allowed_sources=("127.0.0.0/8",),
+        ),
+        trigger_callback=lambda _r: allowed_ev.set(),
+    )
+    srv_allow.start()
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.sendto(msg.encode("utf-8"), ("127.0.0.1", srv_allow.server_port))
+        assert allowed_ev.wait(timeout=1.5)
+    finally:
+        srv_allow.stop()

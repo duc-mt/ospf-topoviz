@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Sequence
@@ -14,9 +15,14 @@ from typing import Any
 from src import __version__
 from src.events import TopologyEvent
 from src.notifier.base import (
+    DEFAULT_MAX_RETRIES,
+    DEFAULT_RETRY_BACKOFF,
+    MAX_RETRY_BACKOFF,
     BaseNotifier,
     build_no_redirect_opener,
+    is_retryable_http_error,
     parse_bool,
+    retry_delay,
     sanitize_url,
     validate_http_url,
 )
@@ -71,6 +77,8 @@ class WebhookConfig:
     events: list[str] = field(default_factory=list)
     timeout: float = 10.0
     headers: dict[str, str] = field(default_factory=dict)
+    max_retries: int = DEFAULT_MAX_RETRIES
+    retry_backoff: float = DEFAULT_RETRY_BACKOFF
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> WebhookConfig:
@@ -94,6 +102,16 @@ class WebhookConfig:
             events=[str(e) for e in (data.get("events") or ())],
             timeout=float(data.get("timeout", 10.0)),
             headers={str(k): str(v) for k, v in (data.get("headers") or {}).items()},
+            max_retries=max(
+                0, min(int(data.get("max_retries", DEFAULT_MAX_RETRIES)), 5)
+            ),
+            retry_backoff=max(
+                0.0,
+                min(
+                    float(data.get("retry_backoff", DEFAULT_RETRY_BACKOFF)),
+                    MAX_RETRY_BACKOFF,
+                ),
+            ),
         )
 
 
@@ -201,17 +219,41 @@ class WebhookNotifier(BaseNotifier):
         }
         if not any(k.lower() == "user-agent" for k in headers):
             headers["User-Agent"] = f"ospf-topoviz/{__version__}"
-        req = urllib.request.Request(
-            self.config.url, data=body, headers=headers, method="POST"
-        )
         opener = build_no_redirect_opener()
-        try:
-            with opener.open(req, timeout=self.config.timeout) as resp:
-                return 200 <= getattr(resp, "status", 200) < 300
-        except (urllib.error.URLError, OSError, TimeoutError, ValueError) as exc:
-            logger.warning(
-                "Webhook '%s' delivery failed: %s",
-                self.config.name,
-                sanitize_url(exc),
+        max_attempts = max(0, int(self.config.max_retries)) + 1
+        for attempt in range(max_attempts):
+            req = urllib.request.Request(
+                self.config.url, data=body, headers=headers, method="POST"
             )
-            return False
+            try:
+                with opener.open(req, timeout=self.config.timeout) as resp:
+                    status = getattr(resp, "status", 200)
+                    if 200 <= status < 300:
+                        return True
+                    if (
+                        status in (429, 500, 502, 503, 504)
+                        and attempt + 1 < max_attempts
+                    ):
+                        delay = retry_delay(attempt, self.config.retry_backoff)
+                        if delay > 0:
+                            time.sleep(delay)
+                        continue
+                    logger.warning(
+                        "Webhook '%s' returned HTTP %s",
+                        self.config.name,
+                        status,
+                    )
+                    return False
+            except (urllib.error.URLError, OSError, TimeoutError, ValueError) as exc:
+                if is_retryable_http_error(exc) and attempt + 1 < max_attempts:
+                    delay = retry_delay(attempt, self.config.retry_backoff, exc)
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                logger.warning(
+                    "Webhook '%s' delivery failed: %s",
+                    self.config.name,
+                    sanitize_url(exc),
+                )
+                return False
+        return False

@@ -608,3 +608,102 @@ def test_render_preserves_uppercase_extension_and_cleans_scratch_on_error(
         viz.render(g, diff)
     leftovers = [p.name for p in tmp_path.iterdir() if p.name.startswith(".TOPO.")]
     assert leftovers == []
+
+
+def test_dot_labels_neutralize_html_like_injection_and_backslashes(tmp_path):
+    import shutil
+    import warnings
+
+    import graphviz
+
+    evil_id = "<evil>:n"
+    evil_html = '<<table><tr><td href="javascript:alert(1)">x</td></tr></table>>'
+    g = nx.DiGraph(
+        filtered_area="<area0>",
+        sources=[{"name": "<seed\\name>", "status": "ok"}],
+        adjacency_issues=[
+            {
+                "router": "10.0.0.1",
+                "neighbor": "<ghost>",
+                "state": "<script>",
+                "interface": "<img src=x>",
+            }
+        ],
+    )
+    g.add_node(
+        "10.0.0.1",
+        type="router",
+        resolved=True,
+        areas=["<area0>"],
+        border_areas=["<area1>"],
+    )
+    g.add_node(
+        "10.0.0.2",
+        type="router",
+        resolved=True,
+        areas=["<area2>"],
+    )
+    g.add_node(
+        evil_id,
+        type="router",
+        resolved=True,
+        areas=["<area0>"],
+    )
+    g.add_edge(
+        "10.0.0.1",
+        "10.0.0.2",
+        metric=10,
+        link_type="point-to-point",
+        area="<area0>",
+        interface="<img src=x>",
+        interface_address="192.0.2.1\\",
+    )
+    g.add_edge(
+        "10.0.0.1",
+        evil_id,
+        metric=5,
+        link_type="point-to-point",
+        area="<area0>",
+    )
+
+    opts = VisualOptions(
+        names={
+            "10.0.0.1": evil_html,
+            "10.0.0.2": "core-1\\",
+            evil_id: "<node>",
+        }
+    )
+    viz = TopologyVisualizer(options=opts)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", graphviz.DotSyntaxWarning)
+        dot = viz.build_digraph(g, TopologyDiff())
+    assert not [w for w in caught if issubclass(w.category, graphviz.DotSyntaxWarning)]
+
+    src = dot.source
+    assert re.search(r"(?:label|taillabel|headlabel)=<", src) is None
+    assert "<evil>:n --" not in src
+    assert "\t<evil>:n" not in src
+    assert '"<<table>' in src or "<table>" in src
+    assert "core-1\\\\" in src
+    assert "Area <area0>" in src
+
+    if shutil.which("dot") is not None:
+        import xml.etree.ElementTree as ET
+
+        svg_path = tmp_path / "out.svg"
+        TopologyVisualizer(output_path=svg_path, options=opts).render(g, TopologyDiff())
+        svg = svg_path.read_text(encoding="utf-8")
+        assert "xlink:href" not in svg.lower()
+        root = ET.fromstring(svg)
+        for elem in root.iter():
+            local_tag = elem.tag.rsplit("}", 1)[-1].lower()
+            assert local_tag not in ("a", "script", "table", "img")
+            for attr_name, attr_val in elem.attrib.items():
+                local_attr = attr_name.rsplit("}", 1)[-1].lower()
+                assert local_attr != "href"
+                assert "javascript:" not in attr_val.lower()
+        assert any(
+            evil_html in (elem.text or "")
+            for elem in root.iter()
+            if elem.tag.rsplit("}", 1)[-1].lower() == "text"
+        )

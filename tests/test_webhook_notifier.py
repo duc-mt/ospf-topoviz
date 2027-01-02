@@ -288,3 +288,45 @@ def test_slack_webhook_escapes_mrkdwn_and_truncates_section_to_3000_chars() -> N
         and not sec_text.endswith("&l")
         and not sec_text.endswith("&a")
     )
+
+
+def test_webhook_retries_transient_5xx_and_429_but_not_400() -> None:
+    import io
+    import urllib.error
+
+    cfg = WebhookConfig(
+        name="wh-retry",
+        enabled=True,
+        url="https://hooks.example.test/retry",
+        max_retries=2,
+        retry_backoff=0.0,
+    )
+    notifier = WebhookNotifier(cfg)
+    ok_resp = MagicMock()
+    ok_resp.status = 200
+    ok_resp.__enter__.return_value = ok_resp
+
+    err_503 = urllib.error.HTTPError(
+        cfg.url, 503, "Service Unavailable", {}, io.BytesIO(b"busy")
+    )
+    with patch(
+        "urllib.request.OpenerDirector.open", side_effect=[err_503, ok_resp]
+    ) as m_open:
+        assert notifier.send_alert("T", "M", level="critical") is True
+        assert m_open.call_count == 2
+
+    err_429 = urllib.error.HTTPError(
+        cfg.url, 429, "Too Many Requests", {}, io.BytesIO(b"slow")
+    )
+    with patch(
+        "urllib.request.OpenerDirector.open", side_effect=[err_429, ok_resp]
+    ) as m_open2:
+        assert notifier.send_alert("T", "M", level="critical") is True
+        assert m_open2.call_count == 2
+
+    err_400 = urllib.error.HTTPError(
+        cfg.url, 400, "Bad Request", {}, io.BytesIO(b"bad")
+    )
+    with patch("urllib.request.OpenerDirector.open", side_effect=[err_400]) as m_open3:
+        assert notifier.send_alert("T", "M", level="critical") is False
+        assert m_open3.call_count == 1

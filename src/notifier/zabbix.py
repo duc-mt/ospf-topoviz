@@ -14,7 +14,13 @@ from datetime import UTC, datetime
 from typing import Any
 
 from src.events import TopologyEvent
-from src.notifier.base import parse_bool
+from src.notifier.base import (
+    DEFAULT_MAX_RETRIES,
+    DEFAULT_RETRY_BACKOFF,
+    MAX_RETRY_BACKOFF,
+    parse_bool,
+    retry_delay,
+)
 
 logger = logging.getLogger("ospf_tracker.notifier.zabbix")
 _FAILED_RE = re.compile(r"failed:\s*(\d+)", re.IGNORECASE)
@@ -44,6 +50,8 @@ class ZabbixConfig:
     port: int = 10051
     host: str = "ospf-topoviz"
     timeout: float = 10.0
+    max_retries: int = DEFAULT_MAX_RETRIES
+    retry_backoff: float = DEFAULT_RETRY_BACKOFF
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> ZabbixConfig:
@@ -54,6 +62,16 @@ class ZabbixConfig:
             port=int(data.get("port", 10051)),
             host=str(data.get("host") or "ospf-topoviz"),
             timeout=float(data.get("timeout", 10.0)),
+            max_retries=max(
+                0, min(int(data.get("max_retries", DEFAULT_MAX_RETRIES)), 5)
+            ),
+            retry_backoff=max(
+                0.0,
+                min(
+                    float(data.get("retry_backoff", DEFAULT_RETRY_BACKOFF)),
+                    MAX_RETRY_BACKOFF,
+                ),
+            ),
         )
 
 
@@ -100,43 +118,80 @@ class ZabbixExporter:
             separators=(",", ":"),
         ).encode("utf-8")
         packet = b"ZBXD\x01" + struct.pack("<II", len(payload), 0) + payload
-        try:
-            with socket.create_connection(
-                (host, self.config.port), timeout=self.config.timeout
-            ) as sock:
-                sock.sendall(packet)
-                hdr = self._recv_exact(sock, 13)
-                if len(hdr) < 13 or hdr[:5] != b"ZBXD\x01":
-                    return False
-                resp_len, _reserved = struct.unpack("<II", hdr[5:13])
-                body = self._recv_exact(sock, min(resp_len, 1024 * 1024))
-                parsed = json.loads(body.decode("utf-8"))
-                if parsed.get("response") != "success":
-                    return False
-                info = str(parsed.get("info") or "")
-                m = _FAILED_RE.search(info)
-                if m and int(m.group(1)) > 0:
-                    logger.warning(
-                        "Zabbix Trapper reported item failures on %s:%s: %s",
-                        host,
-                        self.config.port,
-                        info,
-                    )
-                    return False
-                return True
-        except (OSError, TimeoutError, ValueError) as exc:
-            logger.warning(
-                "Zabbix Trapper push to %s:%s failed: %s",
-                host,
-                self.config.port,
-                exc,
-            )
-            return False
+        max_attempts = max(0, int(self.config.max_retries)) + 1
+        timeout_budget = max(0.05, float(self.config.timeout))
+        for attempt in range(max_attempts):
+            deadline = time.monotonic() + timeout_budget
+            try:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Zabbix Trapper connection timed out")
+                with socket.create_connection(
+                    (host, self.config.port), timeout=remaining
+                ) as sock:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("Zabbix Trapper send timed out")
+                    sock.settimeout(remaining)
+                    sock.sendall(packet)
+                    hdr = self._recv_exact(sock, 13, deadline=deadline)
+                    if len(hdr) < 13:
+                        raise OSError("truncated Zabbix Trapper header")
+                    if hdr[:5] != b"ZBXD\x01":
+                        return False
+                    resp_len, _reserved = struct.unpack("<II", hdr[5:13])
+                    want_len = min(resp_len, 1024 * 1024)
+                    body = self._recv_exact(sock, want_len, deadline=deadline)
+                    if len(body) < want_len:
+                        raise OSError("truncated Zabbix Trapper response body")
+                    parsed = json.loads(body.decode("utf-8"))
+                    if parsed.get("response") != "success":
+                        return False
+                    info = str(parsed.get("info") or "")
+                    m = _FAILED_RE.search(info)
+                    if m and int(m.group(1)) > 0:
+                        logger.warning(
+                            "Zabbix Trapper reported item failures on %s:%s: %s",
+                            host,
+                            self.config.port,
+                            info,
+                        )
+                        return False
+                    return True
+            except (OSError, TimeoutError) as exc:
+                if attempt + 1 < max_attempts:
+                    delay = retry_delay(attempt, self.config.retry_backoff)
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                logger.warning(
+                    "Zabbix Trapper push to %s:%s failed: %s",
+                    host,
+                    self.config.port,
+                    exc,
+                )
+                return False
+            except ValueError as exc:
+                logger.warning(
+                    "Zabbix Trapper push to %s:%s failed: %s",
+                    host,
+                    self.config.port,
+                    exc,
+                )
+                return False
+        return False
 
     @staticmethod
-    def _recv_exact(sock: socket.socket, count: int) -> bytes:
+    def _recv_exact(
+        sock: socket.socket, count: int, *, deadline: float | None = None
+    ) -> bytes:
         chunks = bytearray()
         while len(chunks) < count:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Zabbix Trapper response timed out")
+                sock.settimeout(remaining)
             part = sock.recv(count - len(chunks))
             if not part:
                 break

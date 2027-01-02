@@ -19,9 +19,17 @@ Restart=no
 # Hardening measures
 NoNewPrivileges=true
 ProtectSystem=strict
-ReadWritePaths=/home/nms-net/ospf-topoviz/output /home/nms-net/ospf-topoviz/data /tmp
+ReadWritePaths=/home/nms-net/ospf-topoviz/output /home/nms-net/ospf-topoviz/data
 ProtectHome=read-only
 PrivateTmp=true
+CapabilityBoundingSet=
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import ipaddress
 import logging
 import re
 import socket
@@ -11,6 +12,8 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
+
+from src import parse_bool
 
 logger = logging.getLogger("ospf_tracker.realtime.syslog")
 
@@ -24,16 +27,29 @@ class SyslogTriggerConfig:
     port: int = 5514
     debounce_seconds: float = 2.0
     cooldown_seconds: float = 10.0
+    allowed_sources: tuple[str, ...] = ()
 
     @classmethod
     def from_settings(cls, section: dict[str, Any] | None) -> SyslogTriggerConfig:
         section = section or {}
+        raw_sources = section.get("allowed_sources") or ()
+        if isinstance(raw_sources, str):
+            candidates = [s.strip() for s in raw_sources.split(",") if s.strip()]
+        elif isinstance(raw_sources, (list, tuple, set)):
+            candidates = [str(s).strip() for s in raw_sources if str(s).strip()]
+        else:
+            raise ValueError("syslog_trigger.allowed_sources must be a list of CIDRs")
+        validated: list[str] = []
+        for entry in candidates:
+            ipaddress.ip_network(entry, strict=False)
+            validated.append(entry)
         return cls(
-            enabled=bool(section.get("enabled", False)),
+            enabled=parse_bool(section.get("enabled"), False),
             bind=str(section.get("bind") or "127.0.0.1"),
             port=int(section.get("port", 5514)),
             debounce_seconds=max(0.0, float(section.get("debounce_seconds", 2.0))),
             cooldown_seconds=max(0.0, float(section.get("cooldown_seconds", 10.0))),
+            allowed_sources=tuple(validated),
         )
 
 
@@ -68,12 +84,33 @@ class SyslogTriggerServer:
         self.config = config
         self.trigger_callback = trigger_callback
         self.matcher = matcher or OspfSyslogMatcher()
+        self._allowed_networks = tuple(
+            ipaddress.ip_network(src, strict=False) for src in config.allowed_sources
+        )
         self._sock: socket.socket | None = None
         self._thread: threading.Thread | None = None
         self._stop_ev = threading.Event()
         self._lock = threading.Lock()
         self._timer: threading.Timer | None = None
         self._last_trigger = 0.0
+
+    def is_source_allowed(self, source_ip: str | None) -> bool:
+        """True if ``source_ip`` matches ``config.allowed_sources`` (or no allowlist is set)."""
+        if not self._allowed_networks:
+            return True
+        if not source_ip:
+            return False
+        clean = source_ip.strip().split("%", 1)[0]
+        try:
+            addr = ipaddress.ip_address(clean)
+        except ValueError:
+            return False
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        return any(
+            addr.version == net.version and addr in net
+            for net in self._allowed_networks
+        )
 
     @property
     def server_port(self) -> int:
@@ -86,6 +123,17 @@ class SyslogTriggerServer:
         """Bind UDP socket and begin serving in a background daemon thread."""
         if self._sock is not None:
             return
+        try:
+            bind_is_loopback = ipaddress.ip_address(
+                self.config.bind.strip().split("%", 1)[0]
+            ).is_loopback
+        except ValueError:
+            bind_is_loopback = self.config.bind.strip().lower() == "localhost"
+        if not self._allowed_networks and not bind_is_loopback:
+            logger.warning(
+                "Syslog trigger bound to non-loopback address %s without allowed_sources CIDR allowlist",
+                self.config.bind,
+            )
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind((self.config.bind, self.config.port))
@@ -120,16 +168,24 @@ class SyslogTriggerServer:
     def _serve(self) -> None:
         while not self._stop_ev.is_set() and self._sock is not None:
             try:
-                data, _addr = self._sock.recvfrom(8192)
+                data, addr = self._sock.recvfrom(8192)
             except TimeoutError:
                 continue
             except OSError:
                 break
+            source_ip = addr[0] if addr else ""
+            if not self.is_source_allowed(source_ip):
+                logger.debug(
+                    "Dropped syslog packet from untrusted source %s", source_ip
+                )
+                continue
             text = data.decode("utf-8", errors="replace")
-            self.handle_message(text)
+            self.handle_message(text, source_ip=source_ip)
 
-    def handle_message(self, text: str) -> bool:
-        """Inspect one syslog line; schedule a debounced trigger if it matches an OSPF event."""
+    def handle_message(self, text: str, *, source_ip: str | None = None) -> bool:
+        """Inspect one syslog line; schedule a debounced trigger if allowed and matching an OSPF event."""
+        if source_ip is not None and not self.is_source_allowed(source_ip):
+            return False
         if not self.matcher.matches(text):
             return False
         with self._lock:

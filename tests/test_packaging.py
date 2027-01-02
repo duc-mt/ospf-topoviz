@@ -484,3 +484,53 @@ def test_requirements_lock_targets_supported_python_311_or_312() -> None:
     )
     assert "Python 3.14" not in header
     assert "3.11" in header or "3.12" in header
+
+
+def test_dockerfile_keeps_app_code_root_owned_and_writable_dirs_minimal() -> None:
+    lines = [
+        ln.strip()
+        for ln in (ROOT / "Dockerfile").read_text(encoding="utf-8").splitlines()
+    ]
+    for target in ("main.py", "src", "samples", "config/settings.yaml.example"):
+        matching = [
+            ln for ln in lines if ln.startswith("COPY ") and target in ln.split()
+        ]
+        assert matching, f"missing COPY instruction for {target}"
+        for ln in matching:
+            assert "--chown=appuser:appuser" not in ln, (
+                f"app code must stay root-owned: {ln}"
+            )
+    chown_lines = [ln for ln in lines if "chown" in ln and "appuser:appuser" in ln]
+    assert chown_lines
+    joined = " ".join(chown_lines)
+    assert "/app/data" in joined
+    assert "/app/output" in joined
+    assert "/app/config" not in joined
+    assert "/app/src" not in joined
+
+
+def test_systemd_service_hardening_directives() -> None:
+    active_lines = [
+        ln.strip()
+        for ln in (ROOT / "systemd" / "ospf-topoviz.service")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    ]
+    rw_lines = [ln for ln in active_lines if ln.startswith("ReadWritePaths=")]
+    assert rw_lines
+    rw_tokens = rw_lines[0].split("=", 1)[1].split()
+    assert "/tmp" not in rw_tokens
+
+    required = {
+        "CapabilityBoundingSet=",
+        "ProtectKernelTunables=true",
+        "ProtectKernelModules=true",
+        "ProtectControlGroups=true",
+        "LockPersonality=true",
+        "RestrictRealtime=true",
+        "RestrictSUIDSGID=true",
+        "UMask=0077",
+    }
+    missing = sorted(required - set(active_lines))
+    assert missing == [], f"missing systemd hardening directives: {missing}"

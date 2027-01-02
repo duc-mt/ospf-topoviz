@@ -163,6 +163,8 @@ alerting:
   # event_log:
   #   enabled: false
   #   path: data/events.jsonl
+  #   max_bytes: 10485760      # rotate active log at 10 MiB (0 = disable)
+  #   backup_count: 5
 
 # Real-time event-driven ingestion (Syslog fast-poll, HTTP ingest, BGP-LS)
 # realtime:
@@ -176,6 +178,7 @@ alerting:
 #     port: 5514
 #     debounce_seconds: 2.0
 #     cooldown_seconds: 10.0
+#     allowed_sources: []      # optional list of trusted router IPs/CIDRs (e.g. ["10.0.0.0/8"])
 #   bgpls:
 #     enabled: false
 #     listen_address: 0.0.0.0

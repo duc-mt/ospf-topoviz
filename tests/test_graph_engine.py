@@ -489,3 +489,22 @@ def test_filter_graph_by_area_excludes_cross_area_abr_adjacency_issues():
     view = filter_graph_by_area(g, "0.0.0.0")
     neighbors = [i["neighbor"] for i in view.graph["adjacency_issues"]]
     assert neighbors == ["2.2.2.2", "9.9.9.9"]
+
+
+def test_changelog_rotates_with_bounded_backups(tmp_path):
+    engine = GraphEngine(tmp_path, changelog_max_bytes=250, changelog_backup_count=2)
+    for _ in range(8):
+        engine.process(topology())
+
+    assert engine.changelog_path.exists()
+    assert (tmp_path / "changelog.jsonl.1").exists()
+    assert (tmp_path / "changelog.jsonl.2").exists()
+    assert not (tmp_path / "changelog.jsonl.3").exists()
+    for candidate in (
+        engine.changelog_path,
+        tmp_path / "changelog.jsonl.1",
+        tmp_path / "changelog.jsonl.2",
+    ):
+        for line in candidate.read_text(encoding="utf-8").splitlines():
+            parsed = json.loads(line)
+            assert "nodes" in parsed

@@ -15,10 +15,12 @@ Notes:         Requires Python 3.8+
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import logging
 import math
 import os
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -178,6 +180,33 @@ def short_interface(name: str) -> str:
 
 def _plural(count: int, word: str) -> str:
     return f"{count} {word}" + ("" if count == 1 else "s")
+
+
+_SAFE_DOT_NODE_ID = re.compile(r"^[A-Za-z0-9_.\-/]+$")
+
+
+def _dot_node_id(node_id: Any) -> str:
+    """Return a DOT-safe node identifier, hashing untrusted IDs that contain special syntax."""
+    raw = str(node_id)
+    if _SAFE_DOT_NODE_ID.fullmatch(raw):
+        return graphviz.nohtml(raw)
+    return f"node_{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:16]}"
+
+
+def _dot_escape_text(value: Any) -> str:
+    """Neutralize newlines and backslashes in untrusted text destined for DOT double-quoted labels."""
+    return (
+        str(value)
+        .replace("\r\n", " ")
+        .replace("\r", " ")
+        .replace("\n", " ")
+        .replace("\\", "\\\\")
+    )
+
+
+def _dot_label(lines: Sequence[str]) -> str:
+    """Join escaped label lines with literal DOT line breaks and disable HTML-like parsing."""
+    return graphviz.nohtml("\\n".join(lines))
 
 
 _RANKDIRS = ("auto", "TB", "LR", "BT", "RL")
@@ -383,8 +412,8 @@ class TopologyVisualizer:
             ):  # an endpoint missing from graph and diff still needs a node
                 if end not in drawn:
                     dot.node(
-                        end,
-                        label=end,
+                        _dot_node_id(end),
+                        label=_dot_label([_dot_escape_text(end)]),
                         style="filled,dashed",
                         fillcolor=pal.fill_unresolved,
                         fontcolor=pal.unresolved_text,
@@ -396,7 +425,7 @@ class TopologyVisualizer:
                 attrs.update(
                     color=pal.path, fontcolor=pal.path, penwidth="5", style="solid"
                 )
-            dot.edge(link.a, link.b, **attrs)
+            dot.edge(_dot_node_id(link.a), _dot_node_id(link.b), **attrs)
 
         for issue in graph.graph.get("adjacency_issues") or []:
             router, neighbour = issue["router"], issue["neighbor"]
@@ -406,23 +435,21 @@ class TopologyVisualizer:
                 neighbour not in drawn
             ):  # a router that is trying to join but is not in the LSDB (yet)
                 dot.node(
-                    neighbour,
-                    label=f"{neighbour}\\n(not in LSDB)",
+                    _dot_node_id(neighbour),
+                    label=_dot_label([_dot_escape_text(neighbour), "(not in LSDB)"]),
                     style="filled,dashed",
                     fillcolor=pal.fill_unresolved,
                     color=pal.warn,
                     fontcolor=pal.unresolved_text,
                 )
                 drawn.add(neighbour)
-            text = issue["state"] + (
-                f"\\n{short_interface(issue['interface'])}"
-                if issue.get("interface")
-                else ""
-            )
+            lines = [_dot_escape_text(issue["state"])]
+            if issue.get("interface"):
+                lines.append(_dot_escape_text(short_interface(issue["interface"])))
             dot.edge(
-                router,
-                neighbour,
-                label=text,
+                _dot_node_id(router),
+                _dot_node_id(neighbour),
+                label=_dot_label(lines),
                 color=pal.warn,
                 fontcolor=pal.warn,
                 style="dashed",
@@ -518,14 +545,18 @@ class TopologyVisualizer:
         if side is None or side.attrs.get("link_type") == "attachment":
             return ""
         if side.status == "changed" and side.change:
-            lines = [f"{side.change['old_metric']}\u2192{side.change['new_metric']}"]
+            old_m = _dot_escape_text(side.change["old_metric"])
+            new_m = _dot_escape_text(side.change["new_metric"])
+            lines = [f"{old_m}\u2192{new_m}"]
         else:
-            lines = [str(side.attrs.get("metric", ""))]
+            lines = [_dot_escape_text(side.attrs.get("metric", ""))]
         if self.options.show_interfaces:
             if side.attrs.get("interface"):
-                lines.append(short_interface(str(side.attrs["interface"])))
+                lines.append(
+                    _dot_escape_text(short_interface(str(side.attrs["interface"])))
+                )
             if side.attrs.get("interface_address"):
-                lines.append(str(side.attrs["interface_address"]))
+                lines.append(_dot_escape_text(side.attrs["interface_address"]))
         return "\\n".join(line for line in lines if line)
 
     def _edge_attrs(self, link: _Link, scale) -> dict[str, str]:
@@ -598,13 +629,17 @@ class TopologyVisualizer:
                 ):  # an added/changed link keeps its change colour; Full says nothing is wrong
                     attrs.update(color=color, fontcolor=color)
             else:  # anything short of Full is worth seeing, whatever else changed
+                esc_state = _dot_escape_text(state)
                 attrs.update(color=color, fontcolor=color, penwidth="3.2")
                 for key in ("label", "taillabel", "headlabel"):
                     if key in attrs:
-                        attrs[key] += f"\\n{state}"
+                        attrs[key] += f"\\n{esc_state}"
                         break
                 else:
-                    attrs["label"] = state
+                    attrs["label"] = esc_state
+        for key in ("label", "taillabel", "headlabel"):
+            if key in attrs:
+                attrs[key] = graphviz.nohtml(attrs[key])
         return attrs
 
     def _cost_scale(self, links: list[_Link]):
@@ -660,7 +695,7 @@ class TopologyVisualizer:
         for area in sorted(by_area):
             with dot.subgraph(name="cluster_area_" + re.sub(r"\W+", "_", area)) as sub:
                 sub.attr(
-                    label=f"Area {area}",
+                    label=_dot_label([f"Area {_dot_escape_text(area)}"]),
                     labeljust="l",
                     style="dashed",
                     color=self.palette.muted,
@@ -678,9 +713,9 @@ class TopologyVisualizer:
         """Draw one node: shape by role, fill by resolved/unresolved, outline by diff status."""
         pal = self.palette
         if attrs.get("type") == "network":
-            label = display_name(node_id, attrs)
+            lines = [_dot_escape_text(display_name(node_id, attrs))]
             if attrs.get("dr"):
-                label += f"\\nDR {attrs['dr']}"
+                lines.append(f"DR {_dot_escape_text(attrs['dr'])}")
             look = {
                 "shape": "diamond",
                 "fillcolor": pal.fill_network,
@@ -688,7 +723,11 @@ class TopologyVisualizer:
             }
         else:
             name = self.options.names.get(node_id)
-            label = f"{name}\\n{node_id}" if name else node_id
+            lines = (
+                [_dot_escape_text(name), _dot_escape_text(node_id)]
+                if name
+                else [_dot_escape_text(node_id)]
+            )
             look = {
                 "shape": self.options.router_shape,
                 "fillcolor": pal.fill_router,
@@ -699,14 +738,15 @@ class TopologyVisualizer:
                 r for r, on in (("ABR", attrs.get("abr")), ("ASBR", is_asbr)) if on
             ]
             if roles:
-                label += "\\n" + "/".join(roles)
+                lines.append("/".join(roles))
             if attrs.get("max_metric"):
-                label += "\\nMAX-METRIC"
+                lines.append("MAX-METRIC")
             externals = attrs.get("externals") or ()
             if externals:
-                label += f"\\n{_plural(len(externals), 'external route')}"
+                lines.append(_plural(len(externals), "external route"))
             if attrs.get("border_areas"):  # an area view: this router is the edge of it
-                label += "\\nalso in area " + ", ".join(attrs["border_areas"])
+                border = ", ".join(_dot_escape_text(a) for a in attrs["border_areas"])
+                lines.append(f"also in area {border}")
             if attrs.get("abr"):
                 look["peripheries"] = (
                     "2"  # a second outline marks the routers that join areas
@@ -728,12 +768,12 @@ class TopologyVisualizer:
                 color=pal.muted,
                 style="filled,dashed",
             )
-            label += "\\n(no LSA)"
+            lines.append("(no LSA)")
         if attrs.get(
             "stale"
         ):  # its LSA is no longer being refreshed: the router is probably gone
             look.update(color=pal.warn, style="filled,dashed", penwidth="2")
-            label += f"\\nstale LSA ({attrs.get('lsa_age', 0) // 60} min)"
+            lines.append(f"stale LSA ({attrs.get('lsa_age', 0) // 60} min)")
         if status == "added":
             look.update(color=pal.added, penwidth="3")
         elif status == "removed":
@@ -744,7 +784,7 @@ class TopologyVisualizer:
                 style="filled,dashed",
                 penwidth="2",
             )
-        target.node(node_id, label=label, **look)
+        target.node(_dot_node_id(node_id), label=_dot_label(lines), **look)
 
     # ------------------------------------------------------------ layout / text
     def _rankdir(self, links: list[_Link]) -> str:
@@ -760,12 +800,15 @@ class TopologyVisualizer:
 
     @staticmethod
     def _title(graph: nx.DiGraph, diff: TopologyDiff, links: list[_Link]) -> str:
-        stamp = graph.graph.get("generated_at") or graph.graph.get("parsed_at") or ""
+        stamp = _dot_escape_text(
+            graph.graph.get("generated_at") or graph.graph.get("parsed_at") or ""
+        )
         kinds = [attrs.get("type") for _, attrs in graph.nodes(data=True)]
         live_links = sum(
             1 for link in links if TopologyVisualizer._link_status(link) != "removed"
         )
-        area = graph.graph.get("filtered_area")
+        raw_area = graph.graph.get("filtered_area")
+        area = _dot_escape_text(raw_area) if raw_area else ""
         lines = [
             f"OSPF topology{f' - area {area} only' if area else ''}  |  {_plural(kinds.count('router'), 'router')}, "
             f"{_plural(kinds.count('network'), 'transit network')}, {_plural(live_links, 'link')}  |  {stamp}"
@@ -821,8 +864,12 @@ class TopologyVisualizer:
             )
         sources = graph.graph.get("sources") or []
         if len(sources) > 1:
-            ok = [s["name"] for s in sources if s.get("status") == "ok"]
-            lost = [s["name"] for s in sources if s.get("status") != "ok"]
+            ok = [
+                _dot_escape_text(s["name"]) for s in sources if s.get("status") == "ok"
+            ]
+            lost = [
+                _dot_escape_text(s["name"]) for s in sources if s.get("status") != "ok"
+            ]
             line = f"merged from {_plural(len(ok), 'router')}: {', '.join(ok)}"
             lines.append(
                 line + (f"   |   NOT POLLED: {', '.join(lost)}" if lost else "")
@@ -852,7 +899,7 @@ class TopologyVisualizer:
                 else "baseline updated (--accept-changes)"
             )
             lines.append(f"SUSPECT RUN - possible partial LSDB; {held}")
-        return "\\n".join(lines)
+        return _dot_label(lines)
 
     # ---------------------------------------------------------------- rendering
     def render(
