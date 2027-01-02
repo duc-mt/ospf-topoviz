@@ -244,7 +244,7 @@ def test_zabbix_trapper_handles_reserved_header_clock_failed_count_and_ipv6_brac
         raise OSError("refused")
 
     monkeypatch.setattr(socket, "create_connection", _spy_conn)
-    cfg6 = ZabbixConfig(enabled=True, server="[::1]", port=10051)
+    cfg6 = ZabbixConfig(enabled=True, server="[::1]", port=10051, max_retries=0)
     assert ZabbixExporter(cfg6).export_events(_sample_events()) is False
     assert seen_hosts == ["::1"]
     monkeypatch.setattr(socket, "create_connection", real_conn)
@@ -274,3 +274,160 @@ def test_loki_ns_timestamp_exact_int64_and_naive_utc(monkeypatch) -> None:
         monkeypatch.undo()
         if hasattr(time, "tzset"):
             time.tzset()
+
+
+def test_event_log_rotates_and_serializes_concurrent_writes(tmp_path) -> None:
+    log_path = tmp_path / "events.jsonl"
+    exp = EventLogExporter(
+        EventLogConfig(enabled=True, path=log_path, max_bytes=300, backup_count=2)
+    )
+    events = _sample_events()
+    for _ in range(10):
+        assert exp.export_events([events[0]]) == 1
+
+    assert (tmp_path / "events.jsonl.1").exists()
+    assert (tmp_path / "events.jsonl.2").exists()
+    assert not (tmp_path / "events.jsonl.3").exists()
+    assert log_path.stat().st_size <= 600
+
+    conc_path = tmp_path / "concurrent.jsonl"
+    conc_exp = EventLogExporter(
+        EventLogConfig(
+            enabled=True, path=conc_path, max_bytes=1024 * 1024, backup_count=2
+        )
+    )
+    threads = [
+        threading.Thread(
+            target=lambda: [conc_exp.export_events([events[0]]) for _ in range(20)]
+        )
+        for _ in range(8)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(5)
+    raw_lines = conc_path.read_text(encoding="utf-8").splitlines()
+    assert len(raw_lines) == 160
+    assert all(json.loads(line)["event_type"] == "link_down" for line in raw_lines)
+
+
+def test_loki_retries_transient_errors_and_skips_client_4xx() -> None:
+    import io
+    import urllib.error
+
+    cfg = LokiConfig(
+        enabled=True,
+        url="http://loki.local:3100/loki/api/v1/push",
+        max_retries=2,
+        retry_backoff=0.0,
+    )
+    exp = LokiExporter(cfg)
+    err_503 = urllib.error.HTTPError(
+        cfg.url, 503, "Service Unavailable", {}, io.BytesIO(b"busy")
+    )
+    ok_resp = MagicMock()
+    ok_resp.status = 204
+    ok_resp.__enter__.return_value = ok_resp
+
+    with patch(
+        "urllib.request.OpenerDirector.open", side_effect=[err_503, ok_resp]
+    ) as m_open:
+        assert exp.export_events(_sample_events()) is True
+        assert m_open.call_count == 2
+
+    err_400 = urllib.error.HTTPError(
+        cfg.url, 400, "Bad Request", {}, io.BytesIO(b"bad")
+    )
+    with patch("urllib.request.OpenerDirector.open", side_effect=[err_400]) as m_open2:
+        assert exp.export_events(_sample_events()) is False
+        assert m_open2.call_count == 1
+
+
+def test_zabbix_retries_transient_errors_and_enforces_overall_recv_deadline(
+    monkeypatch,
+) -> None:
+    import socket
+    import time
+
+    calls = 0
+    real_conn = socket.create_connection
+
+    class Handler(socketserver.BaseRequestHandler):
+        def handle(self) -> None:
+            hdr = self.request.recv(13)
+            length, _reserved = struct.unpack("<II", hdr[5:13])
+            data = b""
+            while len(data) < length:
+                chunk = self.request.recv(length - len(data))
+                if not chunk:
+                    break
+                data += chunk
+            resp = b'{"response":"success","info":"processed: 2; failed: 0; total: 2"}'
+            self.request.sendall(b"ZBXD\x01" + struct.pack("<II", len(resp), 0) + resp)
+
+    with socketserver.TCPServer(("127.0.0.1", 0), Handler) as srv:
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.handle_request, daemon=True)
+        t.start()
+
+        def _flaky_conn(addr, timeout=None):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise OSError("temporary reset")
+            return real_conn(addr, timeout=timeout)
+
+        monkeypatch.setattr(socket, "create_connection", _flaky_conn)
+        cfg = ZabbixConfig(
+            enabled=True,
+            server="127.0.0.1",
+            port=port,
+            host="ospf-core",
+            max_retries=1,
+            retry_backoff=0.0,
+        )
+        assert ZabbixExporter(cfg).export_events(_sample_events()) is True
+        assert calls == 2
+        t.join(timeout=2)
+    monkeypatch.setattr(socket, "create_connection", real_conn)
+
+    stop_trickle = threading.Event()
+
+    class TrickleHandler(socketserver.BaseRequestHandler):
+        def handle(self) -> None:
+            hdr = self.request.recv(13)
+            length, _reserved = struct.unpack("<II", hdr[5:13])
+            remaining = length
+            while remaining > 0:
+                chunk = self.request.recv(remaining)
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+            try:
+                self.request.sendall(b"ZBXD\x01" + struct.pack("<II", 100, 0))
+                for _ in range(100):
+                    if stop_trickle.is_set():
+                        break
+                    self.request.sendall(b"x")
+                    time.sleep(0.05)
+            except OSError:
+                pass
+
+    with socketserver.TCPServer(("127.0.0.1", 0), TrickleHandler) as srv:
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.handle_request, daemon=True)
+        t.start()
+        try:
+            start = time.monotonic()
+            cfg_slow = ZabbixConfig(
+                enabled=True,
+                server="127.0.0.1",
+                port=port,
+                timeout=0.15,
+                max_retries=0,
+            )
+            assert ZabbixExporter(cfg_slow).export_events(_sample_events()) is False
+            assert time.monotonic() - start < 0.7
+        finally:
+            stop_trickle.set()
+            t.join(timeout=2)

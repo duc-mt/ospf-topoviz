@@ -20,9 +20,10 @@ import logging
 import os
 import re
 import sqlite3
+import threading
 import uuid
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -30,7 +31,14 @@ from typing import Any
 
 import networkx as nx
 
-from src import TrackerError, atomic_write_text, node_sort_key
+from src import (
+    DEFAULT_JSONL_BACKUPS,
+    DEFAULT_JSONL_MAX_BYTES,
+    TrackerError,
+    append_jsonl_locked,
+    atomic_write_text,
+    node_sort_key,
+)
 from src.correlation import CRITICAL, area_key, correlate
 from src.events import TopologyEvent, diff_to_events
 from src.vendors.base import SourceDetail
@@ -445,12 +453,22 @@ class HistoryStore:
         self.path = Path(path)
         self.max_runs = max_runs
         self.last_recorded_events: list[TopologyEvent] = []
+        self._init_lock = threading.Lock()
+        self._schema_ready = False
+
+    def _initialize_schema(self, conn: sqlite3.Connection) -> None:
+        with suppress(sqlite3.OperationalError):
+            conn.execute("PRAGMA journal_mode=WAL")
+        with suppress(sqlite3.OperationalError):
+            conn.execute("PRAGMA synchronous=NORMAL")
+        conn.executescript(self._SCHEMA)
 
     # ------------------------------------------------------------- plumbing
     @contextmanager
     def _connect(self, create: bool = False) -> Iterator[sqlite3.Connection | None]:
         """Open the database (``None`` if it does not exist and ``create`` is False); always closes it."""
-        if not create and not self.path.exists():
+        existed = self.path.exists()
+        if not create and not existed:
             yield None
             return
         try:
@@ -463,8 +481,13 @@ class HistoryStore:
             ) from exc
         conn.row_factory = sqlite3.Row
         try:
+            with suppress(sqlite3.OperationalError):
+                conn.execute("PRAGMA busy_timeout = 10000")
             if create:
-                conn.executescript(self._SCHEMA)
+                with self._init_lock:
+                    if not self._schema_ready or not existed:
+                        self._initialize_schema(conn)
+                        self._schema_ready = True
             yield conn
         finally:
             conn.close()
@@ -550,6 +573,7 @@ class HistoryStore:
                 self._connect(create=True) as conn,
                 conn,
             ):  # the inner ``with`` is the transaction
+                conn.execute("BEGIN IMMEDIATE")
                 prev_row = conn.execute(
                     "SELECT findings FROM runs ORDER BY seq DESC LIMIT 1"
                 ).fetchone()
@@ -950,6 +974,9 @@ class GraphEngine:
         data_dir: str | os.PathLike | None = None,
         guard: GuardConfig | None = None,
         history: HistoryConfig | None = None,
+        *,
+        changelog_max_bytes: int = DEFAULT_JSONL_MAX_BYTES,
+        changelog_backup_count: int = DEFAULT_JSONL_BACKUPS,
     ) -> None:
         self.data_dir = (
             Path(data_dir) if data_dir is not None else self._DEFAULT_DATA_DIR
@@ -959,6 +986,8 @@ class GraphEngine:
         self.previous_path = self.data_dir / "previous_state.json"
         self.suspect_path = self.data_dir / "suspect_state.json"
         self.changelog_path = self.data_dir / "changelog.jsonl"
+        self._changelog_max_bytes = max(0, int(changelog_max_bytes))
+        self._changelog_backup_count = max(0, int(changelog_backup_count))
         history = history or HistoryConfig()
         #: Every accepted run is appended here (``data/history/history.db``); ``None`` when switched off.
         self.history: HistoryStore | None = (
@@ -1599,9 +1628,12 @@ class GraphEngine:
                 s["name"] for s in sources if s.get("status") == "ok"
             ]
         try:
-            self.changelog_path.parent.mkdir(parents=True, exist_ok=True)
-            with self.changelog_path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(entry) + "\n")
+            append_jsonl_locked(
+                self.changelog_path,
+                [json.dumps(entry)],
+                max_bytes=self._changelog_max_bytes,
+                backup_count=self._changelog_backup_count,
+            )
         except OSError as exc:
             logger.warning(
                 "Could not write to changelog %s: %s", self.changelog_path, exc

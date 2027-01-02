@@ -382,3 +382,30 @@ def test_history_retention_keeps_exact_max_runs_with_seq_gaps(tmp_path):
     events, total = store.query_events(limit=50)
     assert total == 3
     assert "20261201T000001Z-00000001" not in {e["run_id"] for e in events}
+
+
+def test_history_store_uses_wal_mode_and_runs_schema_ddl_once(tmp_path):
+    engine = engine_in(tmp_path)
+    store = engine.history
+    assert store is not None
+    graph = engine.build_graph(topology())
+    diff = TopologyDiff(baseline_available=False)
+
+    init_calls = 0
+    orig_init = store._initialize_schema
+
+    def _spy(conn):
+        nonlocal init_calls
+        init_calls += 1
+        return orig_init(conn)
+
+    store._initialize_schema = _spy
+    store.record(graph, diff, run_id="20261201T000001Z-00000001")
+    store.record(graph, diff, run_id="20261201T000002Z-00000002")
+    store.record(graph, diff, run_id="20261201T000003Z-00000003")
+
+    assert init_calls == 1
+    assert store._schema_ready is True
+    with sqlite3.connect(store.path) as conn:
+        mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+    assert str(mode).lower() == "wal"
